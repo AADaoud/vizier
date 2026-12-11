@@ -180,8 +180,10 @@ describe('persistence', () => {
 	it('reloads saved chunks and leaves no temp file behind', async () => {
 		const dir = tmpDir();
 		const app = createFakeApp([{ path: 'a.md', content: padded('Ideas — notes on things') }]);
-		await index1(new VaultIndex(dir), app);
-		expect(fs.readdirSync(dir)).toEqual(['vault_index.json']);
+		const first = new VaultIndex(dir);
+		await index1(first, app);
+		await first.flush();
+		expect(fs.readdirSync(dir).sort()).toEqual(['vault_index.json', 'vault_index.vec']);
 
 		const reloaded = new VaultIndex(dir);
 		embed.calls.length = 0;

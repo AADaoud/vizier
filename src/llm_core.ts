@@ -634,7 +634,7 @@ export async function getEmbedding(
 }
 
 /** Cosine similarity between two equal-length vectors. */
-export function cosineSimilarity(a: number[], b: number[]): number {
+export function cosineSimilarity(a: ArrayLike<number>, b: ArrayLike<number>): number {
 	let dot = 0, na = 0, nb = 0;
 	for (let i = 0; i < a.length; i++) {
 		dot += (a[i] ?? 0) * (b[i] ?? 0);

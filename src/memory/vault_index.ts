@@ -10,7 +10,9 @@
  * Architecture:
  *   - Chunk notes by heading (H2/H3 sections), fall back to ~400-char windows
  *   - Embed each chunk via Ollama's embedding API (embedding role)
- *   - Persist index as {path, chunk_id, text_hash, model, vector, text} in vault_index.json
+ *   - Persist chunk metadata {path, chunk_id, text_hash, model, text, dim} in
+ *     vault_index.json and the vectors, as float32, in vault_index.vec. Saved at
+ *     most every 30 s while editing, and on unload.
  *   - Incremental update on Obsidian vault modify/create/delete events: each
  *     file is re-indexed as a whole, one run at a time per path. Chunks whose
  *     full-text hash and embedding model are unchanged are reused; the rest are
@@ -22,6 +24,7 @@
  */
 
 import { createHash } from 'crypto';
+import { Buffer } from 'buffer';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -48,6 +51,27 @@ const INDEX_DEBOUNCE_MS = 2000;
 // periodic flush (plus a final save) keeps progress durable without the storm.
 const SAVE_EVERY_FILES = 50;
 
+// After an edit, wait this long before writing the index, so a typing session
+// costs one write instead of one per autosave. Pending changes are flushed on
+// plugin unload.
+const SAVE_DELAY_MS = 30_000;
+
+// vault_index.vec: 4-byte magic, uint32 generation, then every chunk's vector
+// as little-endian float32, in the order of vault_index.json's chunks. The
+// generation ties the two files together: a mismatch means they come from
+// different saves, and the index is rebuilt rather than trusted.
+const VEC_MAGIC = 'VZV2';
+const VEC_HEADER_BYTES = 8;
+const INDEX_FORMAT_VERSION = 2;
+
+type StoredChunk = Omit<IndexChunk, 'vector'> & { dim: number };
+interface StoredIndex { version: number; gen: number; chunks: StoredChunk[] }
+
+export interface VaultIndexOptions {
+	/** Delay between an edit and the index write. Default 30 s. */
+	saveDelayMs?: number;
+}
+
 // Embedding vectors are stored at full f64 precision (~17 digits/number), which
 // dominates the file size. 6 decimals is far more than cosine similarity needs
 // and roughly halves the on-disk size and serialization cost.
@@ -65,7 +89,8 @@ export interface IndexChunk {
 	/** Embedding model that produced `vector`. Absent on chunks written before 0.7.8. */
 	model?: string;
 	text: string;
-	vector: number[];
+	/** Float32Array once loaded from disk; number[] when freshly embedded. */
+	vector: readonly number[] | Float32Array;
 	indexed_at: number; // unix ms
 }
 
@@ -186,6 +211,9 @@ function chunkByHeadings(text: string, maxChars = 600): string[] {
 
 export class VaultIndex {
 	private storePath: string;
+	private vecPath: string;
+	private readonly saveDelayMs: number;
+	private saveTimer: ReturnType<typeof setTimeout> | null = null;
 	private chunks: IndexChunk[] = [];
 	/** chunk_id → chunk, for O(1) lookups during (re)indexing. */
 	private byId = new Map<string, IndexChunk>();
@@ -201,8 +229,10 @@ export class VaultIndex {
 	/** Resolves once the on-disk index has finished loading. */
 	private readonly ready: Promise<void>;
 
-	constructor(pluginDir: string) {
+	constructor(pluginDir: string, opts: VaultIndexOptions = {}) {
 		this.storePath = path.join(pluginDir, 'vault_index.json');
+		this.vecPath   = path.join(pluginDir, 'vault_index.vec');
+		this.saveDelayMs = opts.saveDelayMs ?? SAVE_DELAY_MS;
 		// Load asynchronously so a large index file doesn't block plugin onload
 		// (and thus Obsidian launch). Public methods await `ready` before use.
 		this.ready = this.load();
@@ -218,49 +248,126 @@ export class VaultIndex {
 
 		this.chunks = [];
 		if (raw !== null) {
+			let parsed: unknown;
 			try {
-				const parsed: unknown = JSON.parse(raw);
-				if (!Array.isArray(parsed)) throw new Error('index is not an array');
-				this.chunks = parsed as IndexChunk[];
+				parsed = JSON.parse(raw);
+				if (!Array.isArray(parsed) && (parsed as StoredIndex | null)?.version !== INDEX_FORMAT_VERSION) {
+					throw new Error('unrecognised index format');
+				}
 			} catch (err) {
 				// Keep the unreadable file aside rather than letting the next
 				// save overwrite it; the index rebuilds from the vault.
 				const aside = `${this.storePath}.corrupt-${Date.now()}`;
 				console.warn(`[Vizier] vault index unreadable, keeping it as ${path.basename(aside)}:`, err);
 				try { await fs.promises.rename(this.storePath, aside); } catch { /* best-effort */ }
+				parsed = null;
+			}
+			if (Array.isArray(parsed)) {
+				// 0.7.x: one JSON array with vectors inline. Rewritten in the
+				// current format at the next save.
+				this.chunks = parsed as IndexChunk[];
+				this.dirty = this.chunks.length > 0;
+			} else if (parsed) {
+				this.chunks = await this.readVectors(parsed as StoredIndex);
 			}
 		}
 		this.byId = new Map(this.chunks.map(c => [c.chunk_id, c]));
 	}
 
-	private saving = false;
+	/** Join stored metadata with vault_index.vec; empty if the two do not match. */
+	private async readVectors(stored: StoredIndex): Promise<IndexChunk[]> {
+		let buf: Buffer;
+		try {
+			buf = await fs.promises.readFile(this.vecPath);
+		} catch {
+			console.warn('[Vizier] vault index vectors missing; the index will be rebuilt.');
+			return [];
+		}
+		const total = stored.chunks.reduce((n, c) => n + c.dim, 0);
+		if (buf.length !== VEC_HEADER_BYTES + total * 4
+			|| buf.toString('latin1', 0, 4) !== VEC_MAGIC
+			|| buf.readUInt32LE(4) !== stored.gen) {
+			console.warn('[Vizier] vault index vectors do not match the index; the index will be rebuilt.');
+			return [];
+		}
+		// Copy into a fresh, aligned buffer: Float32Array needs 4-byte alignment.
+		const floats = new Float32Array(total);
+		new Uint8Array(floats.buffer).set(buf.subarray(VEC_HEADER_BYTES));
+		let at = 0;
+		return stored.chunks.map(({ dim, ...meta }) => {
+			const vector = floats.subarray(at, at + dim); // a view: no copy
+			at += dim;
+			return { ...meta, vector };
+		});
+	}
+
+	private savePromise: Promise<void> | null = null;
 	private savePending = false;
 
 	/**
-	 * Persist the index without blocking the main thread (async write). Calls are
-	 * coalesced: if a save is already running, the latest state is flushed once it
-	 * finishes, so overlapping callers never corrupt the file with interleaved writes.
+	 * Persist the index without blocking on the write. Calls are coalesced: a
+	 * call during a running save is folded into one more write after it, and
+	 * every caller's promise resolves once its changes are on disk.
 	 */
-	private async save(): Promise<void> {
-		if (this.saving) { this.savePending = true; return; }
-		this.saving = true;
-		try {
-			do {
-				this.savePending = false;
-				const data = JSON.stringify(this.chunks); // synchronous snapshot
-				this.dirty = false;
-				// Write to a temp file, then rename: a crash mid-write leaves
-				// the previous index intact instead of truncated JSON.
-				const tmp = `${this.storePath}.tmp`;
-				await fs.promises.writeFile(tmp, data, 'utf-8');
-				await fs.promises.rename(tmp, this.storePath);
-			} while (this.savePending);
-		} catch (err) {
-			this.dirty = true; // nothing reached disk; retry on the next save
-			console.warn('[Vizier] vault index save failed:', err);
-		} finally {
-			this.saving = false;
+	private save(): Promise<void> {
+		if (this.savePromise) { this.savePending = true; return this.savePromise; }
+		this.savePromise = (async () => {
+			try {
+				do {
+					this.savePending = false;
+					await this.writeFiles();
+				} while (this.savePending);
+			} catch (err) {
+				this.dirty = true; // nothing reached disk; retry on the next save
+				console.warn('[Vizier] vault index save failed:', err);
+			} finally {
+				this.savePromise = null;
+			}
+		})();
+		return this.savePromise;
+	}
+
+	/** Write the index after the save delay, unless a write is already scheduled. */
+	private scheduleSave(): void {
+		if (this.saveTimer !== null) return;
+		this.saveTimer = setTimeout(() => {
+			this.saveTimer = null;
+			void this.save();
+		}, this.saveDelayMs);
+	}
+
+	private async writeFiles(): Promise<void> {
+		// Synchronous snapshot, so edits during the write go into the next one.
+		const gen = Math.floor(Math.random() * 0xffffffff);
+		const total = this.chunks.reduce((n, c) => n + c.vector.length, 0);
+		const floats = new Float32Array(total);
+		const stored: StoredChunk[] = [];
+		let at = 0;
+		for (const { vector, ...meta } of this.chunks) {
+			floats.set(vector, at);
+			at += vector.length;
+			stored.push({ ...meta, dim: vector.length });
 		}
+		const header = Buffer.alloc(VEC_HEADER_BYTES);
+		header.write(VEC_MAGIC, 0, 'latin1');
+		header.writeUInt32LE(gen, 4);
+		const vec  = Buffer.concat([header, Buffer.from(floats.buffer)]);
+		const meta = JSON.stringify({ version: INDEX_FORMAT_VERSION, gen, chunks: stored } satisfies StoredIndex);
+		this.dirty = false;
+
+		// Temp files, then rename: a crash mid-write leaves the previous index
+		// intact. Vectors first; a crash between the renames leaves files whose
+		// generations differ, and the index is rebuilt instead of mismatched.
+		await fs.promises.writeFile(`${this.vecPath}.tmp`, vec);
+		await fs.promises.writeFile(`${this.storePath}.tmp`, meta, 'utf-8');
+		await fs.promises.rename(`${this.vecPath}.tmp`, this.vecPath);
+		await fs.promises.rename(`${this.storePath}.tmp`, this.storePath);
+	}
+
+	/** Every chunk, once the index has loaded. */
+	async getChunks(): Promise<readonly IndexChunk[]> {
+		await this.ready;
+		return this.chunks;
 	}
 
 	// ── Index management ─────────────────────────────────────────────
@@ -302,7 +409,7 @@ export class VaultIndex {
 		await this.enqueue(filePath, async () => {
 			if (!this.chunks.some(c => c.path === filePath)) return;
 			this.replaceFileChunks(filePath, []);
-			await this.save();
+			this.scheduleSave();
 		});
 	}
 
@@ -324,7 +431,9 @@ export class VaultIndex {
 	async flush(): Promise<void> {
 		for (const t of this.timers.values()) clearTimeout(t);
 		this.timers.clear();
+		if (this.saveTimer !== null) { clearTimeout(this.saveTimer); this.saveTimer = null; }
 		await this.ready;
+		if (this.savePromise) await this.savePromise;
 		if (this.dirty) await this.save();
 	}
 
@@ -400,7 +509,7 @@ export class VaultIndex {
 			&& next.every((c, i) => c.chunk_id === old[i]?.chunk_id && c.text_hash === old[i]?.text_hash);
 		if (!unchanged) this.replaceFileChunks(file.path, next);
 
-		if (!defer && this.dirty) await this.save();
+		if (!defer && this.dirty) this.scheduleSave();
 		return { added, failed };
 	}
 
