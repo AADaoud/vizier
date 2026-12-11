@@ -18,7 +18,8 @@ import { buildLLMConfig, callStreamingCollect } from '../llm_core';
 import type { AIAgentSettings } from '../settings';
 import type { MemoryManager } from '../memory/memory_manager';
 import { recordRun } from '../traces';
-import { ensureFolder, sanitizeFilename, deduplicatePath } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
+import { runExclusive } from '../utils/singleFlight';
 
 // ── Context gathering ──────────────────────────────────────────────────────
 
@@ -49,13 +50,21 @@ function recentActivity(app: App, days = 7, limit = 25): string {
 
 // ── Generation ─────────────────────────────────────────────────────────────
 
-export async function generateBriefing(
+export function generateBriefing(
+	app: App,
+	settings: AIAgentSettings,
+	memoryManager: MemoryManager | null
+): Promise<string> {
+	return runExclusive('Briefing', () => generateBriefingOnce(app, settings, memoryManager));
+}
+
+async function generateBriefingOnce(
 	app: App,
 	settings: AIAgentSettings,
 	memoryManager: MemoryManager | null
 ): Promise<string> {
 	const start = Date.now();
-	const dateStr = new Date().toISOString().slice(0, 10);
+	const dateStr = localDate();
 
 	const intake = latestIntakeNote(app, settings);
 	const intakeContent = intake ? (await app.vault.cachedRead(intake)).slice(0, 6000) : '(no intake yet)';

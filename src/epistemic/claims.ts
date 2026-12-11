@@ -19,6 +19,7 @@ import type { App, TFile } from 'obsidian';
 import { buildLLMConfig, callStructured } from '../llm_core';
 import { ClaimListSchema, type ClaimList } from '../schemas/index';
 import type { AIAgentSettings } from '../settings';
+import { localDate } from '../utils/noteBuilder';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -48,7 +49,7 @@ function newClaimId(): string {
 }
 
 function todayISO(): string {
-	return new Date().toISOString().slice(0, 10);
+	return localDate();
 }
 
 /** Find a note by basename (case-insensitive) or vault path. */

@@ -1,7 +1,13 @@
 import { App } from 'obsidian';
 
+/** YYYY-MM-DD in the vault owner's time zone (OQ-9). */
+export function localDate(d: Date = new Date()): string {
+	const pad = (n: number) => String(n).padStart(2, '0');
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function today(): string {
-	return new Date().toISOString().slice(0, 10);
+	return localDate();
 }
 
 export function sanitizeFilename(name: string): string {

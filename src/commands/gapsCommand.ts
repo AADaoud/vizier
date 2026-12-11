@@ -15,7 +15,7 @@ import { buildLLMConfig, callStructured } from '../llm_core';
 import { GapReportSchema, type GapReport } from '../schemas/index';
 import type { AIAgentSettings } from '../settings';
 import { recordRun } from '../traces';
-import { ensureFolder, sanitizeFilename, deduplicatePath } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
 
 type AddMessage = (role: string, content: string) => void;
 
@@ -114,12 +114,12 @@ export async function executeGaps(
 		// Persist to the inbox
 		const folder = settings.inboxFolder || 'Vizier/Inbox';
 		await ensureFolder(app, folder);
-		const title = `Gap Report ${new Date().toISOString().slice(0, 10)}${focus ? ` - ${focus}` : ''}`;
+		const title = `Gap Report ${localDate()}${focus ? ` - ${focus}` : ''}`;
 		const notePath = await deduplicatePath(app, `${folder}/${sanitizeFilename(title)}`);
 		await app.vault.create(notePath, [
 			'---',
 			'type: gap-report',
-			`created: ${new Date().toISOString().slice(0, 10)}`,
+			`created: ${localDate()}`,
 			'---',
 			'',
 			md,

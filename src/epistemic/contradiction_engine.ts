@@ -27,7 +27,8 @@ import { ContradictionReportSchema, type ContradictionReport } from '../schemas/
 import type { AIAgentSettings } from '../settings';
 import { recordRun } from '../traces';
 import { getAllClaims, type VaultClaim } from './claims';
-import { ensureFolder, sanitizeFilename, deduplicatePath } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
+import { runExclusive } from '../utils/singleFlight';
 
 // ── Tuning ─────────────────────────────────────────────────────────────────
 
@@ -71,7 +72,15 @@ export interface ScanResult {
 	flagged: number;
 }
 
-export async function runContradictionScan(
+export function runContradictionScan(
+	app: App,
+	settings: AIAgentSettings,
+	pluginDir: string
+): Promise<ScanResult> {
+	return runExclusive('Contradiction scan', () => runContradictionScanOnce(app, settings, pluginDir));
+}
+
+async function runContradictionScanOnce(
 	app: App,
 	settings: AIAgentSettings,
 	pluginDir: string
@@ -173,7 +182,7 @@ async function writeFlagNote(
 		'status: open',
 		`severity: ${report.severity}`,
 		`tension: ${report.tension_type}`,
-		`created: ${new Date().toISOString().slice(0, 10)}`,
+		`created: ${localDate()}`,
 		`claim_ids: [${a.claim.id}, ${b.claim.id}]`,
 		'---',
 		'',

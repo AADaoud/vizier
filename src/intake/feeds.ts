@@ -18,14 +18,15 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { requestUrl, type App } from 'obsidian';
+import { requestUrl, TFile, type App } from 'obsidian';
+import { runExclusive } from '../utils/singleFlight';
 import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { buildLLMConfig, callStructured } from '../llm_core';
 import { TriageResultSchema, type TriageResult } from '../schemas/index';
 import type { AIAgentSettings } from '../settings';
 import type { MemoryManager } from '../memory/memory_manager';
 import { recordRun } from '../traces';
-import { ensureFolder, sanitizeFilename } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, localDate } from '../utils/noteBuilder';
 
 // ── Tuning ─────────────────────────────────────────────────────────────────
 
@@ -131,7 +132,17 @@ export function parseFeedUrls(raw: string): string[] {
 	return raw.split(/[\n,]/).map(s => s.trim()).filter(s => /^https?:\/\//.test(s));
 }
 
-export async function runIntake(
+export function runIntake(
+	app: App,
+	settings: AIAgentSettings,
+	pluginDir: string,
+	memoryManager: MemoryManager | null,
+	onProgress?: (msg: string) => void
+): Promise<IntakeResult> {
+	return runExclusive('Feed intake', () => intake(app, settings, pluginDir, memoryManager, onProgress));
+}
+
+async function intake(
 	app: App,
 	settings: AIAgentSettings,
 	pluginDir: string,
@@ -175,7 +186,6 @@ export async function runIntake(
 
 	for (const item of fresh.slice(0, MAX_TRIAGE_PER_RUN)) {
 		result.triaged++;
-		seen.add(item.link);
 		try {
 			onProgress?.(`Triaging: ${item.title.slice(0, 60)}…`);
 			const triage = await callStructured<TriageResult>(
@@ -198,10 +208,13 @@ export async function runIntake(
 					].join('\n'),
 				}]
 			);
+			// Only a completed triage marks the item seen; a failed call is
+			// retried on the next run (OQ-10).
+			seen.add(item.link);
 			if (triage.relevant && triage.score >= RELEVANCE_FLOOR) {
 				kept.push({ item, triage });
 			}
-		} catch { /* triage failure — skip item, stays unseen? no: marked seen to avoid loops */ }
+		} catch { /* triage failed: stays unseen, retried next run */ }
 	}
 	result.kept = kept.length;
 
@@ -209,7 +222,7 @@ export async function runIntake(
 	if (kept.length > 0) {
 		const folder = settings.inboxFolder || 'Vizier/Inbox';
 		await ensureFolder(app, folder);
-		const dateStr = new Date().toISOString().slice(0, 10);
+		const dateStr = localDate();
 		const notePath = `${folder}/${sanitizeFilename(`Intake ${dateStr}`)}.md`;
 
 		const sections = kept
@@ -230,10 +243,12 @@ export async function runIntake(
 			.join('\n---\n\n');
 
 		const existing = app.vault.getAbstractFileByPath(notePath);
-		if (existing) {
-			// Append to today's note if a second run happens
-			const cur = await app.vault.adapter.read(notePath);
-			await app.vault.adapter.write(notePath, cur + '\n---\n\n' + sections);
+		if (existing instanceof TFile) {
+			// Append to today's note on a second run, and keep `items:` right (OQ-11).
+			const cur = await app.vault.read(existing);
+			const next = (cur + '\n---\n\n' + sections)
+				.replace(/^items: (\d+)$/m, (_m, n: string) => `items: ${Number(n) + kept.length}`);
+			await app.vault.modify(existing, next);
 		} else {
 			await app.vault.create(notePath, [
 				'---',

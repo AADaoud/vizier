@@ -17,6 +17,7 @@ import { MemoryManager } from './memory/memory_manager';
 import { VaultIndex } from './memory/vault_index';
 import { runContradictionScan } from './epistemic/contradiction_engine';
 import { schedulerTick, TICK_MS, STARTUP_DELAY } from './scheduler';
+import { BusyError } from './utils/singleFlight';
 import { beginActivity, updateActivity, endActivity } from './ui/activity';
 import { registerServerEnsurer, setServerTokenFile } from './server_lifecycle';
 
@@ -261,7 +262,7 @@ export default class VizierPlugin extends Plugin {
 		if (pluginDir) {
 			const tick = () => {
 				void schedulerTick(this.app, this.settings, pluginDir, this.memoryManager)
-					.catch((err: unknown) => console.warn('[Vizier] scheduler tick failed:', err));
+					.catch((err: unknown) => { if (!(err instanceof BusyError)) console.warn('[Vizier] scheduler tick failed:', err); });
 			};
 			this.registerInterval(window.setTimeout(tick, STARTUP_DELAY) as unknown as number);
 			this.registerInterval(window.setInterval(tick, TICK_MS));
@@ -273,7 +274,7 @@ export default class VizierPlugin extends Plugin {
 					new Notice('Running daily jobs…');
 					void schedulerTick(this.app, this.settings, pluginDir, this.memoryManager, true)
 						.then(ran => new Notice(ran.length ? `Daily jobs done: ${ran.join(', ')}` : 'No jobs enabled — check feature toggles in settings.', 8000))
-						.catch((err: unknown) => new Notice(`Daily jobs failed: ${err instanceof Error ? err.message : String(err)}`, 8000));
+						.catch((err: unknown) => new Notice(err instanceof BusyError ? err.message : `Daily jobs failed: ${err instanceof Error ? err.message : String(err)}`, 8000));
 				},
 			});
 		}

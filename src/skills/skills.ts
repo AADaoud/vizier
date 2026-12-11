@@ -25,7 +25,7 @@ import { buildLLMConfig, callStructured } from '../llm_core';
 import { SkillDraftSchema, type SkillDraft } from '../schemas/index';
 import type { AIAgentSettings } from '../settings';
 import { recordRun } from '../traces';
-import { ensureFolder, sanitizeFilename, deduplicatePath } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
 
 const MIN_CONFIDENCE = 0.6;
 const MAX_SKILLS_IN_PROMPT = 2;
@@ -150,7 +150,7 @@ export async function distillSkill(
 			'type: skill',
 			`keywords: [${keywords.join(', ')}]`,
 			`confidence: ${draft.confidence}`,
-			`created: ${new Date().toISOString().slice(0, 10)}`,
+			`created: ${localDate()}`,
 			'---',
 			'',
 			`# ${draft.title}`,

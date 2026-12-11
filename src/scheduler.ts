@@ -26,6 +26,8 @@ import { generateBriefing } from './intake/briefing';
 import { runContradictionScan } from './epistemic/contradiction_engine';
 import { getAllClaims } from './epistemic/claims';
 import { beginActivity, endActivity } from './ui/activity';
+import { localDate } from './utils/noteBuilder';
+import { runExclusive, BusyError } from './utils/singleFlight';
 
 export const TICK_MS        = 15 * 60 * 1000; // check every 15 min
 export const STARTUP_DELAY  = 5 * 60 * 1000;  // let reindex/capability warmup finish first
@@ -53,10 +55,8 @@ function saveState(pluginDir: string, state: SchedulerState): void {
 }
 
 function todayISO(): string {
-	return new Date().toISOString().slice(0, 10);
+	return localDate();
 }
-
-let _running = false;
 
 /**
  * One scheduler tick. Exported so a manual "run daily jobs now" command can
@@ -69,60 +69,65 @@ export async function schedulerTick(
 	memoryManager: MemoryManager | null,
 	force = false
 ): Promise<string[]> {
-	if (_running) return [];
-	_running = true;
+	// A tick already running → BusyError, so "Run daily jobs now" can say so (AQ-7).
+	return runExclusive('Daily jobs', () => tick(app, settings, pluginDir, memoryManager, force));
+}
+
+async function tick(
+	app: App,
+	settings: AIAgentSettings,
+	pluginDir: string,
+	memoryManager: MemoryManager | null,
+	force: boolean
+): Promise<string[]> {
 	const ran: string[] = [];
 
-	try {
-		const state = loadState(pluginDir);
-		const today = todayISO();
+	const state = loadState(pluginDir);
+	const today = todayISO();
 
-		// 1. Intake
-		if (settings.features.intake && parseFeedUrls(settings.feedUrls ?? '').length > 0
-			&& (force || state.lastIntake !== today)) {
-			beginActivity('sched-intake', 'Daily intake: triaging feeds');
-			try {
-				const r = await runIntake(app, settings, pluginDir, memoryManager);
-				state.lastIntake = today;
-				saveState(pluginDir, state);
-				ran.push(`intake (${r.kept} kept)`);
-				endActivity('sched-intake', true, `Intake done — ${r.kept} item(s) kept`);
-				if (r.kept > 0) new Notice(`Vizier: ${r.kept} new intake item(s) in your inbox.`, 6000);
-			} catch { endActivity('sched-intake', false, 'Intake failed — will retry tomorrow'); }
-		}
+	// 1. Intake
+	if (settings.features.intake && parseFeedUrls(settings.feedUrls ?? '').length > 0
+		&& (force || state.lastIntake !== today)) {
+		beginActivity('sched-intake', 'Daily intake: triaging feeds');
+		try {
+			const r = await runIntake(app, settings, pluginDir, memoryManager);
+			state.lastIntake = today;
+			saveState(pluginDir, state);
+			ran.push(`intake (${r.kept} kept)`);
+			endActivity('sched-intake', true, `Intake done — ${r.kept} item(s) kept`);
+			if (r.kept > 0) new Notice(`Vizier: ${r.kept} new intake item(s) in your inbox.`, 6000);
+		} catch (err) { endActivity('sched-intake', false, err instanceof BusyError ? err.message : 'Intake failed — will retry tomorrow'); }
+	}
 
-		// 2. Briefing
-		if (settings.features.briefing && (force || state.lastBriefing !== today)) {
-			beginActivity('sched-briefing', 'Writing daily briefing');
-			try {
-				const notePath = await generateBriefing(app, settings, memoryManager);
-				state.lastBriefing = today;
-				saveState(pluginDir, state);
-				ran.push('briefing');
-				const name = notePath.replace(/^.*\//, '').replace(/\.md$/, '');
-				endActivity('sched-briefing', true, `Briefing ready: ${name}`);
-				new Notice(`Vizier: daily briefing ready — ${name}`, 6000);
-			} catch { endActivity('sched-briefing', false, 'Briefing failed — will retry tomorrow'); }
-		}
+	// 2. Briefing
+	if (settings.features.briefing && (force || state.lastBriefing !== today)) {
+		beginActivity('sched-briefing', 'Writing daily briefing');
+		try {
+			const notePath = await generateBriefing(app, settings, memoryManager);
+			state.lastBriefing = today;
+			saveState(pluginDir, state);
+			ran.push('briefing');
+			const name = notePath.replace(/^.*\//, '').replace(/\.md$/, '');
+			endActivity('sched-briefing', true, `Briefing ready: ${name}`);
+			new Notice(`Vizier: daily briefing ready — ${name}`, 6000);
+		} catch (err) { endActivity('sched-briefing', false, err instanceof BusyError ? err.message : 'Briefing failed — will retry tomorrow'); }
+	}
 
-		// 3. Contradiction scan (only when there are claims to scan)
-		if ((force || state.lastContradiction !== today) && getAllClaims(app).length >= 2) {
-			beginActivity('sched-contra', 'Scanning claims for contradictions');
-			try {
-				const r = await runContradictionScan(app, settings, pluginDir);
-				state.lastContradiction = today;
-				saveState(pluginDir, state);
-				ran.push(`contradiction scan (${r.flagged} flagged)`);
-				if (r.flagged > 0) {
-					endActivity('sched-contra', true, `${r.flagged} contradiction(s) flagged`);
-					new Notice(`Vizier: ${r.flagged} contradiction(s) flagged for review.`, 8000);
-				} else {
-					endActivity('sched-contra', true, 'No contradictions found');
-				}
-			} catch { endActivity('sched-contra', false, 'Contradiction scan failed'); }
-		}
-	} finally {
-		_running = false;
+	// 3. Contradiction scan (only when there are claims to scan)
+	if ((force || state.lastContradiction !== today) && getAllClaims(app).length >= 2) {
+		beginActivity('sched-contra', 'Scanning claims for contradictions');
+		try {
+			const r = await runContradictionScan(app, settings, pluginDir);
+			state.lastContradiction = today;
+			saveState(pluginDir, state);
+			ran.push(`contradiction scan (${r.flagged} flagged)`);
+			if (r.flagged > 0) {
+				endActivity('sched-contra', true, `${r.flagged} contradiction(s) flagged`);
+				new Notice(`Vizier: ${r.flagged} contradiction(s) flagged for review.`, 8000);
+			} else {
+				endActivity('sched-contra', true, 'No contradictions found');
+			}
+		} catch (err) { endActivity('sched-contra', false, err instanceof BusyError ? err.message : 'Contradiction scan failed'); }
 	}
 
 	return ran;

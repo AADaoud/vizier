@@ -24,7 +24,7 @@ import { buildLLMConfig, callStreamingCollect } from '../llm_core';
 import type { AIAgentSettings } from '../settings';
 import type { VaultIndex } from '../memory/vault_index';
 import { recordRun } from '../traces';
-import { ensureFolder, sanitizeFilename, deduplicatePath } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
 import { extractClaimsFromText, addClaim, findNote } from '../epistemic/claims';
 
 type AddMessage = (role: string, content: string) => void;
@@ -122,7 +122,7 @@ export async function executeResearch(
 			'---',
 			'type: research',
 			`topic: ${topic}`,
-			`created: ${new Date().toISOString().slice(0, 10)}`,
+			`created: ${localDate()}`,
 			'---',
 			'',
 			`# Research: ${topic}`,
@@ -220,7 +220,7 @@ export async function executeCurriculum(
 			'---',
 			'type: curriculum',
 			`topic: ${topic}`,
-			`created: ${new Date().toISOString().slice(0, 10)}`,
+			`created: ${localDate()}`,
 			'---',
 			'',
 			`# Curriculum: ${topic}`,
