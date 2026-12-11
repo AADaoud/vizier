@@ -353,7 +353,7 @@ export class MemoryManager {
 	 * Returns the stored memory if one was found and added.
 	 */
 	processInlineCommand(message: string): StoredMemory | null {
-		const match = /^remember:\s*(.+)$/im.exec(message);
+		const match = /^\s*remember:\s*([\s\S]+)$/i.exec(message);
 		if (!match || !match[1]) return null;
 		return this.addDirect(match[1].trim());
 	}

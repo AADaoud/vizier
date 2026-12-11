@@ -23,6 +23,7 @@ import type { AIAgentSettings } from '../settings';
 import type { LLMMessage } from '../llm_core';
 import {
 	buildLLMConfig,
+	withPreferredModel,
 	callStructured,
 	callStreaming,
 	estimateTokens,
@@ -188,13 +189,15 @@ export async function runAgentLoop(
 	settings: AIAgentSettings,
 	onEvent: (event: AgentEvent) => void,
 	memories: Array<{ text: string; category: string }> = [],
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	/** Model picked in the chat; goes first in the default chain (OQ-2). */
+	preferredModel?: string
 ): Promise<void> {
 	const startTime  = Date.now();
 	// Stop means stop: no more LLM calls, no more tool executions (tools can
 	// open modals — a run that only *ignores* events keeps spawning them).
 	const aborted = () => signal?.aborted === true;
-	const cfg        = buildLLMConfig(settings);
+	const cfg        = withPreferredModel(buildLLMConfig(settings), preferredModel);
 	const toolsUsed: string[] = [];
 	let   ok         = true;
 	let   errorMsg   = '';

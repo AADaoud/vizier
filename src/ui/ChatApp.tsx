@@ -13,6 +13,8 @@ import {
 import '../commands/registerAll';
 import { categoryEnabled } from '../commands/categories';
 import { dispatch, CommandContext } from '../commands/registry';
+import { routeSlash } from '../commands/route';
+import { buildLLMConfig, callStreaming, withPreferredModel } from '../llm_core';
 import { runAgentLoop, type AgentEvent } from '../agent/loop';
 import type { MemoryManager } from '../memory/memory_manager';
 import { getActivities, onActivityChange, beginActivity, endActivity, type ActivityItem } from './activity';
@@ -189,6 +191,9 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 	const [commandLoading, setCommandLoading] = useState(false);
 	const [streaming, setStreaming] = useState(false);
 	const [model, setModel] = useState(settings.defaultModel);
+	// Set only when the user picks a model: until then the agent keeps the
+	// configured role chain (OQ-2).
+	const pickedModelRef = useRef<string | undefined>(undefined);
 	const [pickerIndex, setPickerIndex] = useState(0);
 	const [availableModels, setAvailableModels] = useState<string[]>([]);
 	const [ollamaStatus, setOllamaStatus] = useState<'checking' | 'online' | 'offline'>('checking');
@@ -450,7 +455,8 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 					}
 				},
 				memories,
-				signal
+				signal,
+				pickedModelRef.current
 			);
 
 			// Post-turn memory extraction (non-blocking, only if memory feature enabled)
@@ -498,47 +504,21 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		]);
 
 		try {
-			// eslint-disable-next-line no-restricted-globals
-			const response = await fetch(`${settings.ollamaUrl}/api/chat`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					model,
-					messages: [
-						...history.map(m => ({ role: m.role, content: m.content })),
-						{ role: 'user', content: userContent },
-					],
-					stream: true,
-				}),
+			// Through llm_core: the picked model first, the configured chain as
+			// fallback, local context size, and an idle timeout.
+			const cfg = withPreferredModel(buildLLMConfig(settings), model);
+			await callStreaming(cfg, 'default', [
+				...history.map(m => ({ role: m.role, content: m.content })),
+				{ role: 'user' as const, content: userContent },
+			], {}, token => {
+				setMessages(prev => {
+					const last = prev[prev.length - 1];
+					if (last?.role === 'assistant') {
+						return [...prev.slice(0, -1), { role: 'assistant', content: last.content + token }];
+					}
+					return prev;
+				});
 			});
-
-			if (!response.ok) throw new Error(`HTTP ${response.status}`);
-			if (!response.body) throw new Error('No response body');
-
-			const reader  = response.body.getReader();
-			const decoder = new TextDecoder();
-
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				const chunk = decoder.decode(value, { stream: true });
-				for (const line of chunk.split('\n')) {
-					if (!line.trim()) continue;
-					try {
-						const parsed = JSON.parse(line) as { message?: { content?: string } };
-						const token = parsed.message?.content ?? '';
-						if (token) {
-							setMessages(prev => {
-								const last = prev[prev.length - 1];
-								if (last?.role === 'assistant') {
-									return [...prev.slice(0, -1), { role: 'assistant', content: last.content + token }];
-								}
-								return prev;
-							});
-						}
-					} catch { /* partial JSON */ }
-				}
-			}
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			const isConnErr = /failed to fetch|econnrefused|networkerror|network error/i.test(msg);
@@ -555,7 +535,7 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		} finally {
 			setStreaming(false);
 		}
-	}, [model, settings.ollamaUrl]);
+	}, [model, settings]);
 
 	// ── Send handler ───────────────────────────────────────────────────
 	const dispatchInput = useCallback(async (text: string) => {
@@ -578,8 +558,10 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 			serverUrl: settings.serverUrl,
 		};
 
-		// Slash commands route through the existing dispatch system (thin shortcuts)
-		if (parsed) {
+		// Slash commands route through the existing dispatch system (thin shortcuts).
+		// An unknown or switched-off command goes to the agent as free text, which
+		// shows the user message itself, so it is not added here too (OQ-4).
+		if (parsed && routeSlash(parsed.id, settings.commandModules) === 'dispatch') {
 			addMessage('user', text);
 
 			const ctx: CommandContext = {
@@ -597,26 +579,18 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 				},
 			};
 
-			// A command whose group is switched off behaves like an unknown one:
-			// skip dispatch and let it fall through to the agent as free text.
-			const matchedCmd = SLASH_COMMANDS.find(c => c.id === parsed.id);
-			const groupDisabled = matchedCmd ? !categoryEnabled(matchedCmd.category, settings.commandModules) : false;
-
-			const promise = groupDisabled ? null : dispatch(parsed.id, parsed.args, ctx);
+			const promise = dispatch(parsed.id, parsed.args, ctx);
 			if (promise !== null) {
 				setCommandLoading(true);
 				try { await promise; }
 				finally { setCommandLoading(false); }
-				return;
 			}
-
-			// Unknown or disabled slash command — let the agent handle it as free
-			// text (removes the hard "Unknown command" error for agent-era usage)
+			return;
 		}
 
 		// Free-form message → agent loop (or legacy streaming if feature is off)
 		if (settings.features.agentLoop) {
-			await sendToAgent(messages, parsed ? text : text);
+			await sendToAgent(messages, text);
 		} else {
 			await sendToOllama(messages, text);
 		}
@@ -662,7 +636,7 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 				<select
 					className="ai-chat-model-select"
 					value={ollamaStatus === 'online' ? model : ''}
-					onChange={e => setModel(e.target.value)}
+					onChange={e => { pickedModelRef.current = e.target.value; setModel(e.target.value); }}
 					disabled={ollamaStatus !== 'online'}
 					title="Model for slash commands. Free-form chat uses the role chains from Vizier settings."
 				>

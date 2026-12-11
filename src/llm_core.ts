@@ -53,6 +53,16 @@ export function buildLLMConfig(settings: AIAgentSettings): LLMCoreConfig {
 	};
 }
 
+/**
+ * Put a model the user picked in the chat first in a role's chain. The
+ * configured models stay behind it as fallbacks. No pick → chain unchanged.
+ */
+export function withPreferredModel(cfg: LLMCoreConfig, model: string | undefined, role: ModelRole = 'default'): LLMCoreConfig {
+	if (!model) return cfg;
+	const rest = (cfg.roles[role]?.models ?? []).filter(m => m !== model);
+	return { ...cfg, roles: { ...cfg.roles, [role]: { ...cfg.roles[role], models: [model, ...rest] } } };
+}
+
 // ── Cloud vs local models ───────────────────────────────────────────────────
 // Ollama cloud models are named "<model>:cloud" or "<model>:<size>-cloud". The
 // hosted provider manages context, so we never send num_ctx for them and use
