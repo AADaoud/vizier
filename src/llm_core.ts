@@ -10,6 +10,7 @@
  */
 
 import { requestUrl } from 'obsidian';
+import { withTimeout, TimeoutError, TIMEOUTS } from './utils/timeout';
 import type { AIAgentSettings, ModelRole } from './settings';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -145,13 +146,13 @@ async function resolveContextWindow(ollamaUrl: string, model: string): Promise<n
 	//    Prefer an explicit num_ctx override (the real runtime window) over the
 	//    architecture's max context_length.
 	try {
-		const resp = await requestUrl({
+		const resp = await withTimeout(requestUrl({
 			url: `${ollamaUrl}/api/show`,
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ name: model }),
 			throw: false,
-		});
+		}), TIMEOUTS.ollamaQuick, 'Ollama');
 		if (resp.status === 200) {
 			const data = resp.json as { parameters?: string; model_info?: Record<string, unknown> };
 			const numCtx = parseNumCtx(data.parameters);
@@ -208,7 +209,7 @@ async function installedModels(ollamaUrl: string): Promise<string[]> {
 	const cached = _installed.get(ollamaUrl);
 	if (cached && Date.now() - cached.fetchedAt < INSTALLED_TTL_MS) return cached.names;
 	try {
-		const resp = await requestUrl({ url: `${ollamaUrl}/api/tags`, throw: false });
+		const resp = await withTimeout(requestUrl({ url: `${ollamaUrl}/api/tags`, throw: false }), TIMEOUTS.ollamaQuick, 'Ollama');
 		if (resp.status === 200) {
 			const data = resp.json as { models?: { name: string }[] };
 			const names = (data.models ?? []).map(m => m.name);
@@ -250,7 +251,7 @@ export async function detectCapabilities(ollamaUrl: string, model: string): Prom
 
 	let structuredOutputs = false;
 	try {
-		const resp = await requestUrl({
+		const resp = await withTimeout(requestUrl({
 			url: `${ollamaUrl}/api/chat`,
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -262,7 +263,7 @@ export async function detectCapabilities(ollamaUrl: string, model: string): Prom
 				options: { num_predict: 20 },
 			}),
 			throw: false,
-		});
+		}), TIMEOUTS.ollamaQuick, 'Ollama');
 		if (resp.status === 200) {
 			const data = resp.json as { message?: { content?: string } };
 			const parsed = JSON.parse(data.message?.content ?? '{}') as { ok?: unknown };
@@ -423,13 +424,13 @@ export async function callStructured<T>(
 		}
 
 		try {
-			const resp = await requestUrl({
+			const resp = await withTimeout(requestUrl({
 				url: `${ep}/api/chat`,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(body),
 				throw: false,
-			});
+			}), TIMEOUTS.chat, 'Ollama');
 
 			if (resp.status === 0) throw new Error('Cannot reach Ollama. Is it running? (`ollama serve`)');
 			if (resp.status >= 400) throw new Error(`Ollama error HTTP ${resp.status}`);
@@ -488,9 +489,20 @@ export async function callStreaming(
 		// Local models honor only the num_ctx we send; cloud models manage their own.
 		const ctxOpt = await localNumCtxOption(cfg, ep, model);
 
+		// Abort when Ollama sends nothing for TIMEOUTS.chat: before the first
+		// byte or mid-stream. Each received chunk restarts the clock.
+		const controller = new AbortController();
+		let idle: ReturnType<typeof setTimeout> | undefined;
+		const touch = () => {
+			clearTimeout(idle);
+			idle = setTimeout(() => controller.abort(new TimeoutError('Ollama', TIMEOUTS.chat)), TIMEOUTS.chat);
+		};
+
 		try {
+			touch();
 			// eslint-disable-next-line no-restricted-globals
 			const response = await fetch(`${ep}/api/chat`, {
+				signal: controller.signal,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -513,6 +525,7 @@ export async function callStreaming(
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
+				touch();
 				const chunk = decoder.decode(value, { stream: true });
 				for (const line of chunk.split('\n')) {
 					if (!line.trim()) continue;
@@ -530,8 +543,11 @@ export async function callStreaming(
 			// Zero tokens from this model — treat as failure and try next
 			markFail(key);
 		} catch (err) {
-			lastErr = err instanceof Error ? err : new Error(String(err));
+			const reason: unknown = controller.signal.aborted ? controller.signal.reason : err;
+			lastErr = reason instanceof Error ? reason : new Error(String(reason));
 			markFail(key);
+		} finally {
+			clearTimeout(idle);
 		}
 	}
 
@@ -592,13 +608,13 @@ export async function getEmbedding(
 		// Retry transient failures before marking the host dead.
 		for (let attempt = 0; attempt < EMBED_ATTEMPTS; attempt++) {
 			try {
-				const resp = await requestUrl({
+				const resp = await withTimeout(requestUrl({
 					url: `${ep}/api/embeddings`,
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ model, prompt: text }),
 					throw: false,
-				});
+				}), TIMEOUTS.embedding, 'Ollama');
 				if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
 				const data = resp.json as { embedding?: number[] };
 				if (!data.embedding?.length) throw new Error('Empty embedding response');

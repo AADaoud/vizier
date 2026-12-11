@@ -1,4 +1,5 @@
 import { App, TFile, requestUrl } from 'obsidian';
+import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { callOllama, callOllamaStructured } from '../utils/ollama';
 import { callStructured, callStreamingCollect, buildLLMConfig } from '../llm_core';
 import { mapReduceSummarize } from '../utils/chunking';
@@ -10,7 +11,6 @@ import { prepareImageForVision, prepareImageBands, mergeBandTranscriptions } fro
 import { AIAgentSettings } from '../settings';
 import type { CommandCategory } from './categories';
 import { ensureVizierServer, serverRequest } from '../server_lifecycle';
-import { TIMEOUTS } from '../utils/timeout';
 
 export interface SlashCommand {
 	id: string;
@@ -323,14 +323,14 @@ async function fetchAndSummarizeArticle(url: string, model: string, ollamaUrl: s
 	let jinaError: Error | null = null;
 	try {
 		const jinaUrl = `https://r.jina.ai/${url}`;
-		const response = await requestUrl({
+		const response = await withTimeout(requestUrl({
 			url: jinaUrl,
 			headers: {
 				'Accept': 'text/plain',
 				'X-Return-Format': 'markdown',
 			},
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'Jina');
 		if (response.status === 429) throw new Error('Jina rate limit reached (20 requests/minute). Wait a moment and try again.');
 		if (response.status >= 400) throw new Error(`Could not retrieve article (HTTP ${response.status}). The page may be blocked or unavailable.`);
 		const text = response.text.trim();
@@ -345,7 +345,7 @@ async function fetchAndSummarizeArticle(url: string, model: string, ollamaUrl: s
 
 	// Jina failed — fall back to raw HTML fetch
 	onStatus?.('Jina unavailable — fetching raw HTML…');
-	const rawRes = await requestUrl({ url, throw: false });
+	const rawRes = await withTimeout(requestUrl({ url, throw: false }), TIMEOUTS.web, 'The page');
 	if (rawRes.status === 0 || rawRes.status >= 400) {
 		throw jinaError;
 	}
@@ -649,10 +649,10 @@ const CLIP_SCHEMA = {
 /** Fetch a YouTube video's real title via the public oEmbed endpoint (no API key). */
 export async function fetchYouTubeTitle(url: string): Promise<string | null> {
 	try {
-		const resp = await requestUrl({
+		const resp = await withTimeout(requestUrl({
 			url: `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'YouTube');
 		if (resp.status === 200) {
 			const data = resp.json as { title?: string };
 			return data.title?.trim() || null;

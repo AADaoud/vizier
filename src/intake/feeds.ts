@@ -19,6 +19,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import { requestUrl, type App } from 'obsidian';
+import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { buildLLMConfig, callStructured } from '../llm_core';
 import { TriageResultSchema, type TriageResult } from '../schemas/index';
 import type { AIAgentSettings } from '../settings';
@@ -151,7 +152,7 @@ export async function runIntake(
 	for (const url of urls) {
 		try {
 			onProgress?.(`Fetching ${url}…`);
-			const resp = await requestUrl({ url, throw: false });
+			const resp = await withTimeout(requestUrl({ url, throw: false }), TIMEOUTS.web, 'The feed');
 			if (resp.status >= 400) continue;
 			items.push(...parseFeed(resp.text, url));
 		} catch { /* unreachable feed — skip */ }

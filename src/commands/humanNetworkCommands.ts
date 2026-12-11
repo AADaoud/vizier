@@ -1,4 +1,5 @@
 import { App, requestUrl } from 'obsidian';
+import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { callOllama, callOllamaStructured } from '../utils/ollama';
 import { Prompts } from '../prompts';
 import { AIAgentSettings } from '../settings';
@@ -142,7 +143,7 @@ async function downloadImage(app: App, imageUrl: string, attachFolder: string): 
 	// Skip download if file already exists
 	if (app.vault.getAbstractFileByPath(destPath)) return filename;
 
-	const response = await requestUrl({ url: imageUrl, throw: false });
+	const response = await withTimeout(requestUrl({ url: imageUrl, throw: false }), TIMEOUTS.web, 'The image host');
 	if (response.status >= 400) return '';
 
 	await app.vault.createBinary(destPath, response.arrayBuffer);

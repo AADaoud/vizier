@@ -1,4 +1,5 @@
 import { requestUrl } from 'obsidian';
+import { withTimeout, TIMEOUTS } from './timeout';
 import { coerceJSON } from '../llm_core';
 
 interface OllamaMessage {
@@ -18,13 +19,13 @@ export interface OllamaRequest {
 
 export async function callOllama(req: OllamaRequest): Promise<string> {
 	const { ollamaUrl, ...body } = req;
-	const response = await requestUrl({
+	const response = await withTimeout(requestUrl({
 		url: `${ollamaUrl}/api/chat`,
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ ...body, stream: false }),
 		throw: false,
-	});
+	}), TIMEOUTS.chat, 'Ollama');
 
 	if (response.status === 0) {
 		throw new Error('Cannot reach Ollama. Make sure it is running:\n```\nollama serve\n```');

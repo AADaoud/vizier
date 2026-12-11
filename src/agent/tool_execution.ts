@@ -13,6 +13,7 @@
  */
 
 import { App, requestUrl, TFile } from 'obsidian';
+import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import type { AIAgentSettings } from '../settings';
 import { getToolByName } from './tool_schemas';
 import type { ToolCall } from '../schemas/index';
@@ -384,20 +385,20 @@ async function handleWikiLookup(
 
 	// Wikipedia search
 	try {
-		const searchResp = await requestUrl({
+		const searchResp = await withTimeout(requestUrl({
 			url: `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&origin=*`,
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'Wikipedia');
 		if (searchResp.status >= 400) throw new Error(`Wikipedia search HTTP ${searchResp.status}`);
 		const searchData = searchResp.json as { query?: { search?: Array<{ title: string; snippet: string }> } };
 		const results = searchData.query?.search ?? [];
 		if (results.length === 0) return `Wikipedia: no results for "${query}".`;
 
 		const topTitle = results[0]?.title ?? '';
-		const pageResp = await requestUrl({
+		const pageResp = await withTimeout(requestUrl({
 			url: `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=${detailed ? '' : '&exintro'}&titles=${encodeURIComponent(topTitle)}&format=json&origin=*`,
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'Wikipedia');
 		const pageData = pageResp.json as { query?: { pages?: Record<string, { extract?: string; title: string }> } };
 		const pages = Object.values(pageData.query?.pages ?? {});
 		const page = pages[0];

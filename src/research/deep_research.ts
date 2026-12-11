@@ -19,6 +19,7 @@
  */
 
 import { requestUrl, type App } from 'obsidian';
+import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { buildLLMConfig, callStreamingCollect } from '../llm_core';
 import type { AIAgentSettings } from '../settings';
 import type { VaultIndex } from '../memory/vault_index';
@@ -32,18 +33,18 @@ type AddMessage = (role: string, content: string) => void;
 
 async function wikiBackground(query: string): Promise<{ title: string; extract: string } | null> {
 	try {
-		const searchResp = await requestUrl({
+		const searchResp = await withTimeout(requestUrl({
 			url: `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&origin=*`,
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'Wikipedia');
 		const searchData = searchResp.json as { query?: { search?: Array<{ title: string }> } };
 		const top = searchData.query?.search?.[0]?.title;
 		if (!top) return null;
 
-		const pageResp = await requestUrl({
+		const pageResp = await withTimeout(requestUrl({
 			url: `https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext&titles=${encodeURIComponent(top)}&format=json&origin=*`,
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'Wikipedia');
 		const pageData = pageResp.json as { query?: { pages?: Record<string, { extract?: string; title: string }> } };
 		const page = Object.values(pageData.query?.pages ?? {})[0];
 		if (!page?.extract) return null;
