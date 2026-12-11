@@ -6,7 +6,7 @@ import {
 } from './slashCommands';
 import {
 	executeCreatePerson, executeCreateEvent, executeCreateIdea, executeCreateEntity,
-	executeLink, executeBridge, executeTimeline,
+	executeLink, executeUnlink, executeBridge, executeTimeline,
 } from './humanNetworkCommands';
 import { executeStandardize } from './miscCommands';
 import {
@@ -71,7 +71,11 @@ register('idea', (args, ctx) =>
 );
 
 register('link', (args, ctx) =>
-	executeLink(args, ctx.app, ctx.addMessage, ctx.replaceMessage)
+	executeLink(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.settings)
+);
+
+register('unlink', (args, ctx) =>
+	executeUnlink(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.settings)
 );
 
 register('entity', (args, ctx) =>

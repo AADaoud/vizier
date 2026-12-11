@@ -10,7 +10,6 @@
  *   type: skill
  *   keywords: [research, entity]
  *   confidence: 0.8
- *   uses: 3
  *   ---
  *   ## When to use
  *   ## Procedure
@@ -151,7 +150,6 @@ export async function distillSkill(
 			'type: skill',
 			`keywords: [${keywords.join(', ')}]`,
 			`confidence: ${draft.confidence}`,
-			'uses: 0',
 			`created: ${new Date().toISOString().slice(0, 10)}`,
 			'---',
 			'',

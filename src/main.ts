@@ -483,7 +483,7 @@ export default class VizierPlugin extends Plugin {
 				const entityB = await promptModal(this.app, 'Link entities — second entity', 'Name of second entity…');
 				if (!entityB) return;
 				const { addMessage, replaceMessage } = noticeCallbacks();
-				await executeLink(`${entityA} | ${entityB}`, this.app, addMessage, replaceMessage);
+				await executeLink(`${entityA} | ${entityB}`, this.app, addMessage, replaceMessage, this.settings);
 			},
 		});
 

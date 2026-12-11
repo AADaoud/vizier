@@ -67,3 +67,11 @@ export async function deduplicatePath(app: App, base: string, ext = '.md'): Prom
 	}
 	return path;
 }
+
+/** Create a note in `folder`, adding -2, -3… to the name if it is taken. Returns the path. */
+export async function saveNewNote(app: App, folder: string, filename: string, content: string): Promise<string> {
+	await ensureFolder(app, folder);
+	const filePath = await deduplicatePath(app, folder ? `${folder}/${filename}` : filename);
+	await app.vault.create(filePath, content);
+	return filePath;
+}

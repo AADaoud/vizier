@@ -1,13 +1,13 @@
-import { App, requestUrl } from 'obsidian';
+import { App, TFile, requestUrl } from 'obsidian';
 import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { callOllama, callOllamaStructured } from '../utils/ollama';
 import { Prompts } from '../prompts';
 import { AIAgentSettings } from '../settings';
 import { CommandConfig, AddMessage } from './slashCommands';
-import { findEntityByName, getEntityNotes, getLinkGraph, getNotesByType } from '../utils/vaultQuery';
+import { findEntityByName, findEntitiesByName, getEntityNotes, getLinkGraph, getNotesByType } from '../utils/vaultQuery';
 import {
 	sanitizeFilename, buildYamlArray, buildYamlTagArray, buildDateField,
-	ensureFolder, deduplicatePath, today,
+	ensureFolder, today,
 } from '../utils/noteBuilder';
 import {
 	PersonNote, EventNote, IdeaNote, EntityNote,
@@ -36,6 +36,37 @@ export interface EntityCreateOptions {
 }
 
 type WikiSelection = WikiSearchResult | { custom: true } | null;
+
+// ── One creation path for every entity (OQ-6) ─────────────────────────────
+// Commands and the agent's create_entity share it: an entity that already has
+// a note anywhere in the Human Network folders is never created again.
+
+export function entityFolders(settings: AIAgentSettings): string[] {
+	return [settings.peopleFolder, settings.eventsFolder, settings.ideasFolder, settings.entitiesFolder].filter(Boolean);
+}
+
+/** If `name` already has an entity note, say so and return true. */
+function refuseExisting(app: App, settings: AIAgentSettings, name: string, say: AddMessage): boolean {
+	const existing = findEntityByName(app, name, entityFolders(settings));
+	if (!existing) return false;
+	say('assistant', `**[[${existing.basename}]]** already exists at \`${existing.path}\`. No new note created.`);
+	return true;
+}
+
+/** Write a new entity note; refuses (and says so) if the entity already exists. */
+async function createEntityNote(
+	app: App, settings: AIAgentSettings, folder: string, name: string, content: string, say: AddMessage,
+): Promise<string | null> {
+	if (refuseExisting(app, settings, name, say)) return null;
+	await ensureFolder(app, folder);
+	const filePath = `${folder}/${sanitizeFilename(name)}.md`;
+	if (app.vault.getAbstractFileByPath(filePath)) {
+		say('assistant', `A note already exists at \`${filePath}\`. No new note created.`);
+		return null;
+	}
+	await app.vault.create(filePath, content);
+	return filePath;
+}
 
 async function selectWikiResult(
 	app: App,
@@ -327,6 +358,7 @@ export async function executeCreatePerson(
 		addMessage('assistant', 'Usage: `/person <name>` — e.g. `/person Henry Kissinger`');
 		return;
 	}
+	if (refuseExisting(app, settings, name, addMessage)) return;
 
 	addMessage('assistant', `Searching Wikipedia for **${name}**…`);
 
@@ -365,6 +397,7 @@ export async function executeCreatePerson(
 			tags: ['person'],
 		};
 	} else {
+		if (refuseExisting(app, settings, selection.title, replaceMessage)) return;
 		replaceMessage('assistant', `Fetching page data for **${selection.title}**…`);
 		const pageData = await wikiStep(wikiPage(config.serverUrl, selection.title), interactive, replaceMessage);
 		if (!pageData) return;
@@ -410,10 +443,7 @@ export async function executeCreatePerson(
 		};
 	}
 
-	await ensureFolder(app, settings.peopleFolder);
-	const base = `${settings.peopleFolder}/${sanitizeFilename(note.name)}`;
-	const filePath = await deduplicatePath(app, base);
-	await app.vault.create(filePath, buildPersonContent(note));
+	if (!await createEntityNote(app, settings, settings.peopleFolder, note.name, buildPersonContent(note), replaceMessage)) return;
 
 	replaceMessage('assistant', `Created **[[${note.name}]]** in \`${settings.peopleFolder}\``);
 }
@@ -433,6 +463,7 @@ export async function executeCreateEvent(
 		addMessage('assistant', 'Usage: `/event <title>` — e.g. `/event Cuban Missile Crisis`');
 		return;
 	}
+	if (refuseExisting(app, settings, title, addMessage)) return;
 
 	addMessage('assistant', `Searching Wikipedia for **${title}**…`);
 
@@ -471,6 +502,7 @@ export async function executeCreateEvent(
 			description: '',
 		};
 	} else {
+		if (refuseExisting(app, settings, selection.title, replaceMessage)) return;
 		replaceMessage('assistant', `Fetching page data for **${selection.title}**…`);
 		const pageData = await wikiStep(wikiPage(config.serverUrl, selection.title), interactive, replaceMessage);
 		if (!pageData) return;
@@ -503,10 +535,7 @@ export async function executeCreateEvent(
 		};
 	}
 
-	await ensureFolder(app, settings.eventsFolder);
-	const base = `${settings.eventsFolder}/${sanitizeFilename(note.title)}`;
-	const filePath = await deduplicatePath(app, base);
-	await app.vault.create(filePath, buildEventContent(note));
+	if (!await createEntityNote(app, settings, settings.eventsFolder, note.title, buildEventContent(note), replaceMessage)) return;
 
 	replaceMessage('assistant', `Created **[[${note.title}]]** in \`${settings.eventsFolder}\``);
 }
@@ -526,6 +555,7 @@ export async function executeCreateIdea(
 		addMessage('assistant', 'Usage: `/idea <concept>` — e.g. `/idea Realpolitik`');
 		return;
 	}
+	if (refuseExisting(app, settings, concept, addMessage)) return;
 
 	const description = interactive
 		? await promptModal(app, `Idea: ${concept}`, 'Optional: describe this concept in your own words…')
@@ -550,12 +580,85 @@ export async function executeCreateIdea(
 		tags: ['idea', ...(structured.tags ?? [])],
 	};
 
-	await ensureFolder(app, settings.ideasFolder);
-	const base = `${settings.ideasFolder}/${sanitizeFilename(note.title)}`;
-	const filePath = await deduplicatePath(app, base);
-	await app.vault.create(filePath, buildIdeaContent(note, structured.bio ?? ''));
+	if (!await createEntityNote(app, settings, settings.ideasFolder, note.title, buildIdeaContent(note, structured.bio ?? ''), replaceMessage)) return;
 
 	replaceMessage('assistant', `Created **[[${note.title}]]** in \`${settings.ideasFolder}\``);
+}
+
+type EntityLookup = { file: TFile } | { missing: string } | { ambiguous: TFile[]; name: string };
+
+/** Find one Human Network note by name, or by its path when names clash (OQ-16). */
+function lookupEntity(app: App, settings: AIAgentSettings, arg: string): EntityLookup {
+	if (arg.includes('/')) {
+		const f = app.vault.getAbstractFileByPath(arg.endsWith('.md') ? arg : `${arg}.md`);
+		return f instanceof TFile ? { file: f } : { missing: arg };
+	}
+	const matches = findEntitiesByName(app, arg, entityFolders(settings));
+	const [first] = matches;
+	if (!first) return { missing: arg };
+	if (matches.length > 1) return { ambiguous: matches, name: arg };
+	return { file: first };
+}
+
+/** Resolve both sides of `/link A | B`; reports the problem and returns null if either fails. */
+function lookupPair(app: App, settings: AIAgentSettings, nameA: string, nameB: string, say: AddMessage): [TFile, TFile] | null {
+	const a = lookupEntity(app, settings, nameA);
+	const b = lookupEntity(app, settings, nameB);
+	const missing = [a, b].filter((x): x is { missing: string } => 'missing' in x).map(x => x.missing);
+	if (missing.length) {
+		say('assistant', `Could not find notes: ${missing.map(n => `**${n}**`).join(', ')} in the Human Network folders. Create them first with /person, /event, or /idea.`);
+		return null;
+	}
+	const amb = [a, b].find((x): x is { ambiguous: TFile[]; name: string } => 'ambiguous' in x);
+	if (amb) {
+		say('assistant', `More than one note is named **${amb.name}**:\n${amb.ambiguous.map(f => `- \`${f.path}\``).join('\n')}\n\nRun the command again with the path of the one you mean.`);
+		return null;
+	}
+	if ('file' in a && 'file' in b) return [a.file, b.file];
+	return null;
+}
+
+/** Split a note into its frontmatter (without the closing ---) and the rest. */
+function splitFrontmatter(content: string): { fm: string; rest: string } | null {
+	if (!content.startsWith('---')) return null;
+	const close = content.indexOf('\n---', 3);
+	if (close === -1) return null;
+	return { fm: content.slice(0, close), rest: content.slice(close) };
+}
+
+/** Add `[[target]]` to a frontmatter list field; the body is never consulted (OQ-15). */
+export function addFrontmatterLink(content: string, field: string, target: string): string {
+	const parts = splitFrontmatter(content);
+	if (!parts) return content;
+	let { fm } = parts;
+	const link = `[[${target}]]`;
+	const fieldRegex = new RegExp(`^${field}:[^\\n]*(?:\\n {2}-[^\\n]*)*`, 'm');
+	const match = fieldRegex.exec(fm);
+	if (match) {
+		if (match[0].split('\n').slice(1).some(l => l.includes(link))) return content;
+		const head = match[0].replace(new RegExp(`^${field}:\\s*\\[\\]\\s*$`, 'm'), `${field}:`);
+		fm = fm.slice(0, match.index) + head + `\n  - "${link}"` + fm.slice(match.index + match[0].length);
+	} else {
+		fm = `${fm}\n${field}:\n  - "${link}"`;
+	}
+	return fm + parts.rest;
+}
+
+/** Add a typed relationship unless the same one is already there (NQ-1). */
+export function addRelationship(content: string, target: string, relationship: string): string {
+	const entry = `{target: "[[${target}]]", type: "${relationship.replace(/"/g, '\\"')}"}`;
+	const parts = splitFrontmatter(content);
+	if (!parts || parts.fm.includes(entry)) return content;
+	return appendTypedRelationship(content, entry);
+}
+
+/** Remove every frontmatter list entry that links to `target`: both plain links and relationships. */
+export function removeFrontmatterLink(content: string, target: string): string {
+	const parts = splitFrontmatter(content);
+	if (!parts) return content;
+	const link = `[[${target}]]`;
+	const fm = parts.fm.split('\n').filter(l => !(/^\s+-\s/.test(l) && l.includes(link))).join('\n');
+	return fm + parts.rest;
 }
 
 export async function executeLink(
@@ -563,6 +666,7 @@ export async function executeLink(
 	app: App,
 	addMessage: AddMessage,
 	replaceMessage: AddMessage,
+	settings: AIAgentSettings,
 ): Promise<void> {
 	const parts = args.split('|').map(s => s.trim());
 	if (parts.length < 2 || !parts[0] || !parts[1]) {
@@ -571,19 +675,10 @@ export async function executeLink(
 	}
 
 	const [nameA, nameB] = parts as [string, string];
-	const relationship = parts[2] ?? null;
-	const files = app.vault.getMarkdownFiles();
-
-	const fileA = files.find(f => f.basename.toLowerCase() === nameA.toLowerCase());
-	const fileB = files.find(f => f.basename.toLowerCase() === nameB.toLowerCase());
-
-	if (!fileA || !fileB) {
-		const missing: string[] = [];
-		if (!fileA) missing.push(nameA);
-		if (!fileB) missing.push(nameB);
-		addMessage('assistant', `Could not find notes: ${missing.map(n => `**${n}**`).join(', ')}. Create them first with /person, /event, or /idea.`);
-		return;
-	}
+	const relationship = parts[2] || null;
+	const pair = lookupPair(app, settings, nameA, nameB, addMessage);
+	if (!pair) return;
+	const [fileA, fileB] = pair;
 
 	const contentA = await app.vault.read(fileA);
 	const contentB = await app.vault.read(fileB);
@@ -614,50 +709,50 @@ export async function executeLink(
 		return 'related'; // fallback for generic entity types
 	};
 
-	const fieldA = getRelationField(typeA, typeB);
-	const fieldB = getRelationField(typeB, typeA);
+	let newContentA = addFrontmatterLink(contentA, getRelationField(typeA, typeB), fileB.basename);
+	let newContentB = addFrontmatterLink(contentB, getRelationField(typeB, typeA), fileA.basename);
 
-	const appendToField = (content: string, field: string, linkTarget: string): string => {
-		const link = `[[${linkTarget}]]`;
-
-		// Check if already linked
-		if (content.includes(link)) return content;
-
-		// Try to find the field in frontmatter and append to it
-		const fieldRegex = new RegExp(`(^${field}:[^\\n]*(?:\\n  -[^\\n]*)*)`, 'm');
-		const match = fieldRegex.exec(content);
-
-		if (match) {
-			const insertion = `\n  - "${link}"`;
-			return content.slice(0, match.index + match[0].length) + insertion + content.slice(match.index + match[0].length);
-		}
-
-		// Field not found — insert it before closing ---
-		const closingFm = content.indexOf('\n---', 3);
-		if (closingFm !== -1) {
-			const newField = `\n${field}:\n  - "${link}"`;
-			return content.slice(0, closingFm) + newField + content.slice(closingFm);
-		}
-
-		return content;
-	};
-
-	let newContentA = appendToField(contentA, fieldA, fileB.basename);
-	let newContentB = appendToField(contentB, fieldB, fileA.basename);
-
-	// Typed relationship: append to `relationships` array in both notes
 	if (relationship) {
-		const entryA = `{target: "[[${fileB.basename}]]", type: "${relationship.replace(/"/g, '\\"')}"}`;
-		const entryB = `{target: "[[${fileA.basename}]]", type: "${relationship.replace(/"/g, '\\"')}"}`;
-		newContentA = appendTypedRelationship(newContentA, entryA);
-		newContentB = appendTypedRelationship(newContentB, entryB);
+		newContentA = addRelationship(newContentA, fileB.basename, relationship);
+		newContentB = addRelationship(newContentB, fileA.basename, relationship);
 	}
 
-	await app.vault.modify(fileA, newContentA);
-	await app.vault.modify(fileB, newContentB);
+	if (newContentA !== contentA) await app.vault.modify(fileA, newContentA);
+	if (newContentB !== contentB) await app.vault.modify(fileB, newContentB);
 
 	const relLabel = relationship ? ` (${relationship})` : '';
-	replaceMessage('assistant', `Linked **[[${fileA.basename}]]** ↔ **[[${fileB.basename}]]**${relLabel}`);
+	replaceMessage('assistant', newContentA === contentA && newContentB === contentB
+		? `**[[${fileA.basename}]]** and **[[${fileB.basename}]]** are already linked${relLabel}.`
+		: `Linked **[[${fileA.basename}]]** ↔ **[[${fileB.basename}]]**${relLabel}`);
+}
+
+/** `/unlink A | B`: remove the link, and any typed relationship, from both notes (NQ-1). */
+export async function executeUnlink(
+	args: string,
+	app: App,
+	addMessage: AddMessage,
+	replaceMessage: AddMessage,
+	settings: AIAgentSettings,
+): Promise<void> {
+	const parts = args.split('|').map(s => s.trim());
+	if (parts.length < 2 || !parts[0] || !parts[1]) {
+		addMessage('assistant', 'Usage: `/unlink Entity A | Entity B`');
+		return;
+	}
+	const pair = lookupPair(app, settings, parts[0], parts[1], addMessage);
+	if (!pair) return;
+	const [fileA, fileB] = pair;
+	const contentA = await app.vault.read(fileA);
+	const contentB = await app.vault.read(fileB);
+	const newA = removeFrontmatterLink(contentA, fileB.basename);
+	const newB = removeFrontmatterLink(contentB, fileA.basename);
+	if (newA === contentA && newB === contentB) {
+		replaceMessage('assistant', `**[[${fileA.basename}]]** and **[[${fileB.basename}]]** are not linked.`);
+		return;
+	}
+	if (newA !== contentA) await app.vault.modify(fileA, newA);
+	if (newB !== contentB) await app.vault.modify(fileB, newB);
+	replaceMessage('assistant', `Unlinked **[[${fileA.basename}]]** and **[[${fileB.basename}]]**.`);
 }
 
 function appendTypedRelationship(content: string, entry: string): string {
@@ -665,8 +760,8 @@ function appendTypedRelationship(content: string, entry: string): string {
 	const fieldRegex = /(^relationships:[^\n]*(?:\n {2}-[^\n]*)*)/m;
 	const match = fieldRegex.exec(content);
 	if (match) {
-		const insertion = `\n  - ${entry}`;
-		return content.slice(0, match.index + match[0].length) + insertion + content.slice(match.index + match[0].length);
+		const head = match[0].replace(/^relationships:\s*\[\]\s*$/m, 'relationships:');
+		return content.slice(0, match.index) + head + `\n  - ${entry}` + content.slice(match.index + match[0].length);
 	}
 	const closingFm = content.indexOf('\n---', 3);
 	if (closingFm !== -1) {
@@ -892,6 +987,7 @@ export async function executeCreateEntity(
 		addMessage('assistant', 'Usage: `/entity <type> | <name>` — e.g. `/entity organization | NATO`');
 		return;
 	}
+	if (refuseExisting(app, settings, name, addMessage)) return;
 
 	addMessage('assistant', `Searching Wikipedia for **${name}**…`);
 
@@ -910,6 +1006,7 @@ export async function executeCreateEntity(
 			: opts.description ?? '';
 		note = { type: entityType, name, description, wikipedia: '', related: [], tags: [entityType] };
 	} else {
+		if (refuseExisting(app, settings, selection.title, replaceMessage)) return;
 		replaceMessage('assistant', `Fetching page data for **${selection.title}**…`);
 		const pageData = await wikiStep(wikiPage(config.serverUrl, selection.title), interactive, replaceMessage);
 		if (!pageData) return;
@@ -933,10 +1030,8 @@ export async function executeCreateEntity(
 	}
 
 	const typeFolder = `${settings.entitiesFolder}/${entityType}`;
-	await ensureFolder(app, typeFolder);
-	const base = `${typeFolder}/${sanitizeFilename(note.name)}`;
-	const filePath = await deduplicatePath(app, base);
-	await app.vault.create(filePath, buildEntityContent(note));
+	const filePath = await createEntityNote(app, settings, typeFolder, note.name, buildEntityContent(note), replaceMessage);
+	if (!filePath) return;
 
 	replaceMessage('assistant', `Created **${entityType}** note [[${note.name}]] → \`${filePath}\``);
 }

@@ -1503,3 +1503,9 @@
 	resize: vertical;
 	font-family: var(--font-text);
 }
+
+/* /edit change preview */
+.vizier-diff { max-height: 60vh; overflow: auto; font-size: var(--font-ui-smaller); white-space: pre-wrap; }
+.vizier-diff-add { background: rgba(var(--color-green-rgb), 0.15); }
+.vizier-diff-del { background: rgba(var(--color-red-rgb), 0.15); text-decoration: line-through; }
+.vizier-diff-same { color: var(--text-muted); }

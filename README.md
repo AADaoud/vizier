@@ -23,7 +23,7 @@ Free-form chat runs through a **multi-round agent loop**: the model decides whic
 | Command | What it does |
 |---|---|
 | `/write <topic>` | Generate a structured note with AI-suggested filename, tags, and body |
-| `/edit <instruction>` | Edit the active note following an AI instruction |
+| `/edit <instruction>` | Edit the active note following an AI instruction; shows the change and asks before saving |
 | `/read` | Summarize or ask a question about the active note |
 | Free chat | Stream a conversation with any Ollama model |
 | Add AI abstract callout | Insert an AI-generated summary callout at the top of the active note (palette only) |
@@ -50,6 +50,7 @@ Build a knowledge graph of people, events, ideas, and entities inside your vault
 | `/idea <concept>` | Create a concept or theory note with definition and Wikipedia data |
 | `/entity <type> \| <name>` | Create a note for any entity type (organization, place, movement, etc.) |
 | `/link A \| B` | Add a bidirectional link between two entity notes |
+| `/unlink A \| B` | Remove a link (and any typed relationship) from both notes |
 | `/bridge A \| B` | Find the shortest connection path between two entities |
 | `/timeline <topic or range>` | Build a chronological timeline (e.g. `/timeline Cold War` or `/timeline 1939..1945`) |
 

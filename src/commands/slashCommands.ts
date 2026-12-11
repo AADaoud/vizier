@@ -1,4 +1,4 @@
-import { App, TFile, requestUrl } from 'obsidian';
+import { App, requestUrl } from 'obsidian';
 import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { callOllama, callOllamaStructured } from '../utils/ollama';
 import { callStructured, callStreamingCollect, buildLLMConfig } from '../llm_core';
@@ -6,7 +6,9 @@ import { mapReduceSummarize } from '../utils/chunking';
 import { Prompts } from '../prompts';
 import { ClipLearnModal } from '../ui/ClipLearnModal';
 import { HandwritingReviewModal } from '../ui/HandwritingReviewModal';
-import { sanitizeFilename, sanitizeTag, buildYamlTags, today } from '../utils/noteBuilder';
+import { sanitizeFilename, sanitizeTag, buildYamlTags, today, saveNewNote } from '../utils/noteBuilder';
+import { confirmEditModal } from '../ui/EditDiffModal';
+export { lineDiff } from '../utils/diff';
 import { prepareImageForVision, prepareImageBands, mergeBandTranscriptions } from '../utils/image';
 import { AIAgentSettings } from '../settings';
 import type { CommandCategory } from './categories';
@@ -127,6 +129,13 @@ export const SLASH_COMMANDS: SlashCommand[] = [
 		label: '/link',
 		description: 'Link two entities — e.g. /link Person | Event or /link A | B | relationship',
 		template: '/link ',
+		category: 'humanNetwork',
+	},
+	{
+		id: 'unlink',
+		label: '/unlink',
+		description: 'Remove a link from both notes — e.g. /unlink Person | Event',
+		template: '/unlink ',
 		category: 'humanNetwork',
 	},
 	{
@@ -421,11 +430,11 @@ export async function executeWrite(
 	}
 	const prefix = folderPath === '/' || folderPath === '' ? '' : `${folderPath}/`;
 
-	// Always create a new file — find an unused name if needed
-	let filePath = `${prefix}${sanitized}.md`;
-	for (let i = 2; i <= 10; i++) {
-		if (!app.vault.getAbstractFileByPath(filePath)) break;
-		filePath = `${prefix}${sanitized}-${i}.md`;
+	// Never write a second copy of a note (OQ-20): point to the one there is.
+	const filePath = `${prefix}${sanitized}.md`;
+	if (app.vault.getAbstractFileByPath(filePath)) {
+		replaceMessage('assistant', `**[[${sanitized}]]** already exists at \`${filePath}\`. No new note written. Open it and use \`/edit\` to change it.`);
+		return;
 	}
 
 	const tags = [...(result.tags ?? []), 'ai'].map(sanitizeTag).filter(t => t.length > 0);
@@ -451,7 +460,9 @@ export async function executeEdit(
 	addMessage: AddMessage,
 	replaceMessage: ReplaceMessage,
 	model: string,
-	config: CommandConfig
+	config: CommandConfig,
+	confirm: (noteName: string, before: string, after: string) => Promise<boolean> =
+		(n, b, a) => confirmEditModal(app, n, b, a),
 ): Promise<void> {
 	const instruction = args.trim();
 	if (!instruction) {
@@ -471,7 +482,16 @@ export async function executeEdit(
 			model,
 			messages: [{ role: 'user', content: Prompts.editNote(instruction, content) }],
 		});
-		replaceMessage('assistant', 'Writing changes…');
+		if (edited === content) {
+			replaceMessage('assistant', `No changes suggested for **[[${file.basename}]]**.`);
+			return;
+		}
+		// Show the change and ask before writing (OQ-5).
+		replaceMessage('assistant', 'Review the change…');
+		if (!await confirm(file.basename, content, edited)) {
+			replaceMessage('assistant', `Cancelled. **[[${file.basename}]]** was not changed.`);
+			return;
+		}
 		await app.vault.modify(file, edited);
 		replaceMessage('assistant', `Updated **[[${file.basename}]]**.`);
 	} catch (err) {
@@ -749,18 +769,10 @@ export async function executeClip(
 
 	replaceMessage('assistant', 'Writing to file…');
 	try {
-		const folderExists = app.vault.getAbstractFileByPath(clipsFolder);
-		if (!folderExists) {
-			await app.vault.createFolder(clipsFolder);
-		}
-		const filePath = `${clipsFolder}/${filename}.md`;
-		const existing = app.vault.getAbstractFileByPath(filePath);
-		if (existing instanceof TFile) {
-			await app.vault.modify(existing, noteContent);
-		} else {
-			await app.vault.create(filePath, noteContent);
-		}
-		replaceMessage('assistant', `Saved to **[[${filename}]]**`);
+		// A clip with the same name is saved beside the old one, never over it (OQ-8).
+		const filePath = await saveNewNote(app, clipsFolder, filename, noteContent);
+		const savedName = filePath.replace(/^.*\//, '').replace(/\.md$/, '');
+		replaceMessage('assistant', `Saved to **[[${savedName}]]**`);
 
 		// Entity extraction (async, non-blocking for the user message already shown)
 		if (settings) {
@@ -830,18 +842,10 @@ export async function executeClipLearn(
 	const noteContent = `---\ntype: clip\nsource: "${url}"\ncreated: ${date}\ntags:\n${yamlTags}\n---\n\n${summary}`;
 
 	replaceMessage('assistant', 'Writing to file…');
+	let filePath: string;
 	try {
-		const folderExists = app.vault.getAbstractFileByPath(clipsFolder);
-		if (!folderExists) {
-			await app.vault.createFolder(clipsFolder);
-		}
-		const filePath = `${clipsFolder}/${filename}.md`;
-		const existing = app.vault.getAbstractFileByPath(filePath);
-		if (existing instanceof TFile) {
-			await app.vault.modify(existing, noteContent);
-		} else {
-			await app.vault.create(filePath, noteContent);
-		}
+		// A clip with the same name is saved beside the old one, never over it (OQ-8).
+		filePath = await saveNewNote(app, clipsFolder, filename, noteContent);
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		replaceMessage('assistant', `Failed to save note: ${msg}`);
@@ -852,10 +856,11 @@ export async function executeClipLearn(
 	if (settings) {
 		try {
 			const { runEntityExtraction } = await import('./entityExtraction');
-			await runEntityExtraction(summary, `${clipsFolder}/${filename}.md`, app, addMessage, model, config, settings);
+			await runEntityExtraction(summary, filePath, app, addMessage, model, config, settings);
 		} catch { /* best-effort */ }
 	}
 
+	const savedName = filePath.replace(/^.*\//, '').replace(/\.md$/, '');
 	replaceMessage('assistant', 'Generating study guide…');
 	let studyGuide: string;
 	try {
@@ -866,7 +871,7 @@ export async function executeClipLearn(
 		});
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
-		replaceMessage('assistant', `Saved to **[[${filename}]]** — but failed to generate study guide: ${msg}`);
+		replaceMessage('assistant', `Saved to **[[${savedName}]]** — but failed to generate study guide: ${msg}`);
 		return;
 	}
 
@@ -885,7 +890,7 @@ export async function executeClipLearn(
 	}
 
 	replaceMessage('assistant', chatParts.join('\n'));
-	addMessage('assistant', `Saved to **[[${filename}]]**`);
+	addMessage('assistant', `Saved to **[[${savedName}]]**`);
 
 	new ClipLearnModal(app, meta.title, studyGuide).open();
 }

@@ -358,7 +358,7 @@ async function handleCreateEntity(
 	}
 }
 
-async function handleLinkEntities(params: Record<string, unknown>, app: App): Promise<string> {
+async function handleLinkEntities(params: Record<string, unknown>, app: App, settings: AIAgentSettings): Promise<string> {
 	const entityA = str(params, 'entity_a');
 	const entityB = str(params, 'entity_b');
 	const rel     = str(params, 'relationship');
@@ -367,8 +367,9 @@ async function handleLinkEntities(params: Record<string, unknown>, app: App): Pr
 	const capture = captureMessages();
 	try {
 		const arg = rel ? `${entityA} | ${entityB} | ${rel}` : `${entityA} | ${entityB}`;
-		await executeLink(arg, app, capture.addMessage, capture.replaceMessage);
-		return capture.last() || `Linked [[${entityA}]] ↔ [[${entityB}]].`;
+		await executeLink(arg, app, capture.addMessage, capture.replaceMessage, settings);
+		const out = capture.last() || `Linked [[${entityA}]] ↔ [[${entityB}]].`;
+		return /^(Could not find|More than one)/.test(out) ? `ERROR: ${out}` : out;
 	} catch (err) {
 		return `ERROR: Failed to link entities: ${err instanceof Error ? err.message : String(err)}`;
 	}
@@ -839,7 +840,7 @@ export async function executeTool(
 				output = await handleCreateEntity(call.params, app, settings, cfg);
 				break;
 			case 'link_entities':
-				output = await handleLinkEntities(call.params, app);
+				output = await handleLinkEntities(call.params, app, settings);
 				break;
 			case 'wiki_lookup':
 				output = await handleWikiLookup(call.params, settings, cfg);
