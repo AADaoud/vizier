@@ -523,7 +523,7 @@ export class AIAgentSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Memory')
-			.setDesc('Extract durable facts from conversations and surface them in future sessions.')
+			.setDesc('Extract durable facts from conversations and surface them in future sessions. Also turns on the semantic vault index used by memory and search. Reload the plugin after changing it.')
 			.addToggle(t => t
 				.setValue(this.plugin.settings.features.memory)
 				.onChange(async (v) => { this.plugin.settings.features.memory = v; await this.plugin.saveSettings(); }));

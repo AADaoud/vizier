@@ -380,7 +380,7 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		const conversationHistory = history.map(m => ({ role: m.role, content: m.content }));
 
 		// Retrieve memories for this turn
-		const memories = memoryManager ? memoryManager.retrieve(userContent, 5) : [];
+		const memories = memoryManager ? await memoryManager.recall(userContent, 5, settings) : [];
 
 		// Accumulate the assistant's prose so post-turn extraction sees both sides
 		let assistantText = '';

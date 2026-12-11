@@ -15,7 +15,6 @@
  * never touches user notes. State (last run dates) lives in the plugin dir.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 
 import { Notice, type App } from 'obsidian';
@@ -28,6 +27,7 @@ import { getAllClaims } from './epistemic/claims';
 import { beginActivity, endActivity } from './ui/activity';
 import { localDate } from './utils/noteBuilder';
 import { runExclusive, BusyError } from './utils/singleFlight';
+import { readJsonFile, writeJsonFileAtomic } from './utils/jsonFile';
 
 export const TICK_MS        = 15 * 60 * 1000; // check every 15 min
 export const STARTUP_DELAY  = 5 * 60 * 1000;  // let reindex/capability warmup finish first
@@ -43,14 +43,12 @@ function statePath(pluginDir: string): string {
 }
 
 function loadState(pluginDir: string): SchedulerState {
-	try {
-		return JSON.parse(fs.readFileSync(statePath(pluginDir), 'utf-8')) as SchedulerState;
-	} catch { return {}; }
+	return readJsonFile<SchedulerState>(statePath(pluginDir), {});
 }
 
 function saveState(pluginDir: string, state: SchedulerState): void {
 	try {
-		fs.writeFileSync(statePath(pluginDir), JSON.stringify(state), 'utf-8');
+		writeJsonFileAtomic(statePath(pluginDir), state);
 	} catch { /* best-effort */ }
 }
 

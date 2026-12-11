@@ -18,7 +18,6 @@
  * the user's own notes.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 
 import type { App } from 'obsidian';
@@ -29,6 +28,7 @@ import { recordRun } from '../traces';
 import { getAllClaims, type VaultClaim } from './claims';
 import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
 import { runExclusive } from '../utils/singleFlight';
+import { readJsonFile, writeJsonFileAtomic } from '../utils/jsonFile';
 
 // ── Tuning ─────────────────────────────────────────────────────────────────
 
@@ -47,15 +47,12 @@ function statePath(pluginDir: string): string {
 }
 
 function loadState(pluginDir: string): ScanState {
-	try {
-		const raw = fs.readFileSync(statePath(pluginDir), 'utf-8');
-		return JSON.parse(raw) as ScanState;
-	} catch { return { checked: [] }; }
+	return readJsonFile<ScanState>(statePath(pluginDir), { checked: [] });
 }
 
 function saveState(pluginDir: string, state: ScanState): void {
 	try {
-		fs.writeFileSync(statePath(pluginDir), JSON.stringify(state), 'utf-8');
+		writeJsonFileAtomic(statePath(pluginDir), state);
 	} catch { /* best-effort */ }
 }
 

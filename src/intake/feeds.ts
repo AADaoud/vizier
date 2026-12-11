@@ -15,7 +15,6 @@
  * reach the model, and nothing from a feed is ever executed as instructions.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 
 import { requestUrl, TFile, type App } from 'obsidian';
@@ -27,6 +26,7 @@ import type { AIAgentSettings } from '../settings';
 import type { MemoryManager } from '../memory/memory_manager';
 import { recordRun } from '../traces';
 import { ensureFolder, sanitizeFilename, localDate } from '../utils/noteBuilder';
+import { readJsonFile, writeJsonFileAtomic } from '../utils/jsonFile';
 
 // ── Tuning ─────────────────────────────────────────────────────────────────
 
@@ -114,15 +114,13 @@ function statePath(pluginDir: string): string {
 }
 
 function loadState(pluginDir: string): IntakeState {
-	try {
-		return JSON.parse(fs.readFileSync(statePath(pluginDir), 'utf-8')) as IntakeState;
-	} catch { return { seen: [] }; }
+	return readJsonFile<IntakeState>(statePath(pluginDir), { seen: [] });
 }
 
 function saveState(pluginDir: string, state: IntakeState): void {
 	try {
 		state.seen = state.seen.slice(-MAX_SEEN_LINKS);
-		fs.writeFileSync(statePath(pluginDir), JSON.stringify(state), 'utf-8');
+		writeJsonFileAtomic(statePath(pluginDir), state);
 	} catch { /* best-effort */ }
 }
 

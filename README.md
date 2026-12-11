@@ -14,7 +14,7 @@ A local, privacy-first AI agent for Obsidian powered by [Ollama](https://ollama.
 
 Free-form chat runs through a **multi-round agent loop**: the model decides which tools to call (vault search, read/write/edit notes, fetch URLs, create entities, record claims, and more), executes them, and synthesizes an answer — citing the notes it touched with `[[wikilinks]]`. It keeps a per-model context budget, compacts long conversations, and learns reusable skills from successful multi-step sessions. Disable **Agent loop** in settings to fall back to plain single-call streaming chat.
 
-- **Memory** — durable facts about *you* (interests, positions, current reading) are extracted from conversations and surfaced in later sessions. Say `remember: <fact>` to store one directly. Backed by an embedding-ranked store; toggle with the **Memory** setting.
+- **Memory** — durable facts about *you* (interests, positions, current reading) are extracted from conversations and surfaced in later sessions. Say `remember: <fact>` to store one directly. Recall ranks memories by embedding similarity when the embedding model is available, and by word overlap otherwise. The **Memory** setting also turns on the semantic vault index; changing it takes effect after reloading Vizier.
 - **Semantic vault index** — notes are chunked and embedded so search finds meaning, not just keywords. Built in the background and kept current as you edit. Rebuild any time via **"Rebuild vault search index."**
 - **Active note** — the agent reads the note you have open only when you ask about "this note" (via a `read_active_note` tool), so an open note never silently biases unrelated requests.
 
