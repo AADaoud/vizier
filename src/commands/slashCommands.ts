@@ -528,7 +528,9 @@ export async function executeFind(
 	replaceMessage: ReplaceMessage,
 	addFindResults: AddFindResults,
 	model: string,
-	config: CommandConfig
+	config: CommandConfig,
+	/** Semantic index search, when the index is on and built (OQ-21). Returns note paths, or null to fall back. */
+	contentSearch?: (query: string) => Promise<string[] | null>,
 ): Promise<void> {
 	const query = args.trim();
 	if (!query) {
@@ -579,8 +581,18 @@ export async function executeFind(
 		}
 	}
 
-	// Pass 2: read each unmatched file ONCE, then test all terms against it
-	const unmatched = files.filter(f => !matchMap.has(f.path));
+	// Pass 2, by meaning: the semantic index covers every indexed note (OQ-21).
+	let semantic: string[] | null = null;
+	try { semantic = contentSearch ? await contentSearch(query) : null; } catch { semantic = null; }
+	if (semantic) {
+		for (const path of semantic) {
+			if (!matchMap.has(path)) matchMap.set(path, new Set(['by meaning']));
+		}
+	}
+
+	// Pass 2, by text (index off or not built yet): read each unmatched file
+	// once, up to 300 files, and test all terms against it.
+	const unmatched = semantic ? [] : files.filter(f => !matchMap.has(f.path));
 	for (const file of unmatched.slice(0, 300)) {
 		let text: string;
 		try {

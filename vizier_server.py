@@ -2,8 +2,8 @@
 """
 Vizier server — YouTube transcripts, Wikipedia lookup, and optional OCR assist.
 
-Install: pip install youtube-transcript-api "wikipedia-api>=0.12"
-Optional (OCR assist only): pip install easyocr pillow
+Install: pip install "youtube-transcript-api>=1.2,<2" "wikipedia-api>=0.12,<1"
+Optional (OCR assist only): pip install "easyocr>=1.7,<2" pillow
 Run:     python3 vizier_server.py [--port 11435] [--token-file PATH]
 
 Every route except /health needs the access token in the X-Vizier-Token

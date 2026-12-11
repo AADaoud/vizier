@@ -10,7 +10,7 @@ import { promptModal } from './ui/PromptModal';
 import { mapReduceSummarize } from './utils/chunking';
 import { initTraces } from './traces';
 import { initDebugLog, setDebugLogging } from './debug_log';
-import { warmCapabilities, buildLLMConfig } from './llm_core';
+import { warmCapabilities, buildLLMConfig, setCommandContextWindow } from './llm_core';
 import { invalidateVaultCache } from './agent/prompt_builder';
 import { setAgentVaultIndex, setAgentPluginDir, setAgentMemoryManager } from './agent/tool_execution';
 import { MemoryManager } from './memory/memory_manager';
@@ -644,10 +644,12 @@ export default class VizierPlugin extends Plugin {
 		}
 		const migrated = migrateLegacyRoleDefaults(base.roles);
 		this.settings = base;
+		setCommandContextWindow(base.localContextWindow ?? 8192);
 		if (migrated) await this.saveSettings();
 	}
 
 	async saveSettings() {
+		setCommandContextWindow(this.settings.localContextWindow ?? 8192);
 		await this.saveData(this.settings);
 	}
 }

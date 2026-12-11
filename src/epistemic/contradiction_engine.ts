@@ -187,6 +187,8 @@ async function writeFlagNote(
 		'',
 		`> [!warning] ${report.tension_type.replace(/_/g, ' ')} — ${report.severity} severity`,
 		'',
+		`*The claims below are copied as they read on ${localDate()}. If either note has changed since, check the note itself (claim ids above).*`,
+		'',
 		`**Claim A** (from [[${a.file.basename}]]):`,
 		`> ${a.claim.text}`,
 		'',

@@ -10,9 +10,16 @@ function resp(status: number, json: unknown) {
 
 beforeEach(() => mockRequest.mockReset());
 
+// Commands look up the installed tag (/api/tags) and context size (/api/show)
+// before chatting (AQ-3). Those lookups fail here, so the model is used as-is.
+function chatReturns(r: ReturnType<typeof resp>) {
+	mockRequest.mockImplementation(async (o?: { url: string }) => o?.url?.endsWith('/api/chat') ? r : resp(0, {}));
+}
+const chatCall = () => mockRequest.mock.calls.map(c => c[0] as { url: string; method: string; body: string }).find(c => c?.url?.endsWith('/api/chat'));
+
 describe('callOllama()', () => {
 	it('posts to /api/chat with stream disabled and returns message content', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: 'hello world' } }));
+		chatReturns(resp(200, { message: { content: 'hello world' } }));
 
 		const out = await callOllama({
 			ollamaUrl: 'http://localhost:11434',
@@ -21,7 +28,7 @@ describe('callOllama()', () => {
 		});
 
 		expect(out).toBe('hello world');
-		const arg = mockRequest.mock.calls[0][0] as { url: string; method: string; body: string };
+		const arg = chatCall()!;
 		expect(arg.url).toBe('http://localhost:11434/api/chat');
 		expect(arg.method).toBe('POST');
 		const body = JSON.parse(arg.body) as { stream: boolean; model: string; ollamaUrl?: string };
@@ -32,18 +39,18 @@ describe('callOllama()', () => {
 	});
 
 	it('returns empty string when the response has no content', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, {}));
+		chatReturns(resp(200, {}));
 		expect(await callOllama({ ollamaUrl: 'u', model: 'm', messages: [] })).toBe('');
 	});
 
 	it('throws a "cannot reach Ollama" error on status 0', async () => {
-		mockRequest.mockResolvedValueOnce(resp(0, {}));
+		chatReturns(resp(0, {}));
 		await expect(callOllama({ ollamaUrl: 'u', model: 'm', messages: [] }))
 			.rejects.toThrow(/Cannot reach Ollama/);
 	});
 
 	it('throws on HTTP >= 400', async () => {
-		mockRequest.mockResolvedValueOnce(resp(500, {}));
+		chatReturns(resp(500, {}));
 		await expect(callOllama({ ollamaUrl: 'u', model: 'm', messages: [] }))
 			.rejects.toThrow(/HTTP 500/);
 	});
@@ -51,7 +58,7 @@ describe('callOllama()', () => {
 
 describe('callOllamaStructured()', () => {
 	it('parses JSON content into a typed object', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: '{"title":"T","score":3}' } }));
+		chatReturns(resp(200, { message: { content: '{"title":"T","score":3}' } }));
 		const out = await callOllamaStructured<{ title: string; score: number }>({
 			ollamaUrl: 'u', model: 'm', messages: [],
 		});
@@ -59,7 +66,7 @@ describe('callOllamaStructured()', () => {
 	});
 
 	it('throws a descriptive error on invalid JSON', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: 'not json' } }));
+		chatReturns(resp(200, { message: { content: 'not json' } }));
 		await expect(callOllamaStructured({ ollamaUrl: 'u', model: 'm', messages: [] }))
 			.rejects.toThrow(/invalid JSON/);
 	});
@@ -68,28 +75,28 @@ describe('callOllamaStructured()', () => {
 	// fences or <think> blocks — a bare JSON.parse used to fail here and made
 	// entity creation error out after the user had already answered the modal.
 	it('parses JSON wrapped in a ```json fence (cloud model behavior)', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: '```json\n{"title":"T"}\n```' } }));
+		chatReturns(resp(200, { message: { content: '```json\n{"title":"T"}\n```' } }));
 		const out = await callOllamaStructured<{ title: string }>({ ollamaUrl: 'u', model: 'm', messages: [] });
 		expect(out).toEqual({ title: 'T' });
 	});
 
 	it('parses JSON preceded by a <think> block (thinking model behavior)', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: '<think>hmm</think>{"score":2}' } }));
+		chatReturns(resp(200, { message: { content: '<think>hmm</think>{"score":2}' } }));
 		const out = await callOllamaStructured<{ score: number }>({ ollamaUrl: 'u', model: 'm', messages: [] });
 		expect(out).toEqual({ score: 2 });
 	});
 
 	it('disables the thinking phase (think:false) on structured calls', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: '{}' } }));
+		chatReturns(resp(200, { message: { content: '{}' } }));
 		await callOllamaStructured({ ollamaUrl: 'u', model: 'm', messages: [] });
-		const body = JSON.parse((mockRequest.mock.calls[0][0] as { body: string }).body) as { think?: boolean };
+		const body = JSON.parse(chatCall()!.body) as { think?: boolean };
 		expect(body.think).toBe(false);
 	});
 });
 
 describe('callOllama() thinking models', () => {
 	it('strips a leading <think> block from prose responses', async () => {
-		mockRequest.mockResolvedValueOnce(resp(200, { message: { content: '<think>reasoning…</think>\nThe answer.' } }));
+		chatReturns(resp(200, { message: { content: '<think>reasoning…</think>\nThe answer.' } }));
 		expect(await callOllama({ ollamaUrl: 'u', model: 'm', messages: [] })).toBe('The answer.');
 	});
 });

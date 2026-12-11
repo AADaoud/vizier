@@ -106,6 +106,27 @@ async function localNumCtxOption(
 	return { num_ctx: win };
 }
 
+// ── Slash-command path (AQ-3) ─────────────────────────────────────────────
+// Commands stay user-triggered and outside the agent loop, but resolve the
+// model tag and the local context size the same way as the agent.
+
+let _commandLocalCtx = 8192;
+
+/** Set from the plugin settings on load and on every save. */
+export function setCommandContextWindow(n: number): void {
+	_commandLocalCtx = n;
+}
+
+/** The installed tag for `model` and the options to send with it. */
+export async function prepareCommandModel(
+	ollamaUrl: string,
+	model: string
+): Promise<{ model: string; options: Record<string, number> }> {
+	const resolved = (await resolveModel(ollamaUrl, model)) ?? model;
+	if (isCloudModel(resolved)) return { model: resolved, options: {} };
+	return { model: resolved, options: { num_ctx: await effectiveContextWindow(ollamaUrl, resolved, _commandLocalCtx) } };
+}
+
 // ── Token estimation ──────────────────────────────────────────────────────
 
 /** chars × 0.3 + 4 overhead per message (Odysseus heuristic). */

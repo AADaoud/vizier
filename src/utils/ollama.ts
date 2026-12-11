@@ -1,6 +1,6 @@
 import { requestUrl } from 'obsidian';
 import { withTimeout, TIMEOUTS } from './timeout';
-import { coerceJSON } from '../llm_core';
+import { coerceJSON, prepareCommandModel } from '../llm_core';
 
 interface OllamaMessage {
 	role: string;
@@ -19,11 +19,12 @@ export interface OllamaRequest {
 
 export async function callOllama(req: OllamaRequest): Promise<string> {
 	const { ollamaUrl, ...body } = req;
+	const { model, options } = await prepareCommandModel(ollamaUrl, body.model);
 	const response = await withTimeout(requestUrl({
 		url: `${ollamaUrl}/api/chat`,
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ ...body, stream: false }),
+		body: JSON.stringify({ ...body, model, stream: false, ...(Object.keys(options).length ? { options } : {}) }),
 		throw: false,
 	}), TIMEOUTS.chat, 'Ollama');
 

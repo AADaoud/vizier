@@ -54,7 +54,8 @@ describe('LLM calls give up', () => {
 		mockRequest.mockImplementation(never);
 		const p = callOllama({ ollamaUrl: 'http://o', model: 'm', messages: [] });
 		const check = expect(p).rejects.toThrow(/did not answer/);
-		await vi.advanceTimersByTimeAsync(TIMEOUTS.chat);
+		// tag and context lookups time out first, then the chat itself
+		await vi.advanceTimersByTimeAsync(TIMEOUTS.chat + 2 * TIMEOUTS.ollamaQuick);
 		await check;
 	});
 

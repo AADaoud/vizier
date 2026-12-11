@@ -37,7 +37,11 @@ function venvPython(pluginDir: string): string {
 }
 
 // The server's Wikipedia search needs wikipedia-api 0.12 or newer.
-const WIKIPEDIA_API_REQUIREMENT = 'wikipedia-api>=0.12';
+// Version ranges the server code is written against: new minor releases are
+// picked up, a new major version (which may change the API) is not.
+const WIKIPEDIA_API_REQUIREMENT = 'wikipedia-api>=0.12,<1';
+const YOUTUBE_TRANSCRIPT_REQUIREMENT = 'youtube-transcript-api>=1.2,<2';
+const EASYOCR_REQUIREMENT = 'easyocr>=1.7,<2';
 
 /** Returns the venv pip executable path, platform-aware. */
 function venvPip(pluginDir: string): string {
@@ -264,7 +268,7 @@ export class ServerSetupModal extends Modal {
 				}
 
 				log('Installing core dependencies (youtube-transcript-api, wikipedia-api)…');
-				const pipOk = await runCmd(pip, ['install', '-U', 'youtube-transcript-api', WIKIPEDIA_API_REQUIREMENT], pluginDir, log);
+				const pipOk = await runCmd(pip, ['install', '-U', YOUTUBE_TRANSCRIPT_REQUIREMENT, WIKIPEDIA_API_REQUIREMENT], pluginDir, log);
 				if (!pipOk) {
 					log('❌ Dependency installation failed. Check the log above.');
 					startBtn.disabled = false;
@@ -399,7 +403,7 @@ export class ModelDownloadModal extends Modal {
 
 			// Install easyocr (heavy: PyTorch etc.)
 			const pip = venvPip(this.pluginDir);
-			const pipOk = await runCmd(pip, ['install', 'easyocr'], this.pluginDir, log);
+			const pipOk = await runCmd(pip, ['install', EASYOCR_REQUIREMENT], this.pluginDir, log);
 			if (!pipOk) {
 				spinner.addClass('vizier-hidden');
 				statusEl.textContent = 'Installation failed. Check the log above.';

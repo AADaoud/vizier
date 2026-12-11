@@ -143,7 +143,7 @@ These features require a small local Python server (`vizier_server.py`) that run
 ```bash
 cd <vault>/.obsidian/plugins/vizier
 python3 -m venv .venv
-.venv/bin/pip install -U youtube-transcript-api "wikipedia-api>=0.12"
+.venv/bin/pip install -U "youtube-transcript-api>=1.2,<2" "wikipedia-api>=0.12,<1"
 .venv/bin/python3 vizier_server.py
 ```
 
@@ -217,7 +217,7 @@ Make sure Python 3 is installed (`python3 --version`). If setup fails mid-way, d
 
 **OCR results are inaccurate — can I improve them?**
 
-Results depend on image quality. Ensure the photo is well-lit with minimal skew. After OCR, Vizier automatically runs a cleanup pass through your Ollama model to fix spacing and punctuation.
+Results depend on image quality. Ensure the photo is well-lit with minimal skew. After transcription, a review window shows the text so you can correct it before it is saved. Turning on **Handwriting OCR assist** adds a second reading as a cross-check.
 
 ---
 
