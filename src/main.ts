@@ -18,7 +18,7 @@ import { VaultIndex } from './memory/vault_index';
 import { runContradictionScan } from './epistemic/contradiction_engine';
 import { schedulerTick, TICK_MS, STARTUP_DELAY } from './scheduler';
 import { beginActivity, updateActivity, endActivity } from './ui/activity';
-import { registerServerEnsurer } from './server_lifecycle';
+import { registerServerEnsurer, setServerTokenFile } from './server_lifecycle';
 
 // ── Notice-based message helpers ───────────────────────────────────────────
 
@@ -156,6 +156,8 @@ export default class VizierPlugin extends Plugin {
 		// (transcripts, Wikipedia lookups, OCR) instead of failing with
 		// "server not running" and asking the user to start it by hand.
 		registerServerEnsurer((url) => this.serverManager.ensureServer(url));
+		// The server keeps its access token next to vizier_server.py.
+		setServerTokenFile(pluginDir ? `${pluginDir}/.vizier_token` : null);
 
 		// Auto-start with Obsidian when setup was already done. Deferred so it
 		// never competes with vault load; failure is quiet — on-demand ensure

@@ -17,7 +17,7 @@ import { showWikiSearchModal } from '../ui/WikiSearchModal';
 import { promptManualPerson, promptManualEvent } from '../ui/ManualEntryModal';
 import { promptModal } from '../ui/PromptModal';
 import { showImagePickerModal } from '../ui/ImagePickerModal';
-import { ensureVizierServer } from '../server_lifecycle';
+import { ensureVizierServer, serverRequest } from '../server_lifecycle';
 
 // ── Creation options ──────────────────────────────────────────────────────
 
@@ -162,10 +162,7 @@ async function checkWikiServer(serverUrl: string): Promise<WikiServerStatus> {
 	if (ensured === 'offline' || ensured === 'no-setup') return 'offline';
 	// Server is up — probe the search endpoint to detect missing library
 	try {
-		const probe = await requestUrl({
-			url: `${serverUrl}/wiki/search?q=test&limit=1`,
-			throw: false,
-		});
+		const probe = await serverRequest(serverUrl, '/wiki/search?q=test&limit=1');
 		if (probe.status === 0) return 'offline';
 		if (probe.status === 503) return 'no-wiki-api';
 	} catch {
@@ -175,20 +172,14 @@ async function checkWikiServer(serverUrl: string): Promise<WikiServerStatus> {
 }
 
 async function wikiSearch(serverUrl: string, query: string): Promise<WikiSearchResult[]> {
-	const response = await requestUrl({
-		url: `${serverUrl}/wiki/search?q=${encodeURIComponent(query)}&limit=8`,
-		throw: false,
-	});
+	const response = await serverRequest(serverUrl, `/wiki/search?q=${encodeURIComponent(query)}&limit=8`);
 	if (response.status !== 200) return [];
 	const data = response.json as { results?: WikiSearchResult[] };
 	return data.results ?? [];
 }
 
 async function wikiPage(serverUrl: string, title: string): Promise<WikiPageData | null> {
-	const response = await requestUrl({
-		url: `${serverUrl}/wiki/page?title=${encodeURIComponent(title)}`,
-		throw: false,
-	});
+	const response = await serverRequest(serverUrl, `/wiki/page?title=${encodeURIComponent(title)}`);
 	if (response.status !== 200) return null;
 	return response.json as WikiPageData;
 }

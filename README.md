@@ -146,7 +146,7 @@ python3 -m venv .venv
 .venv/bin/python3 vizier_server.py
 ```
 
-The server runs on `http://127.0.0.1:11435`. You can change this in settings.
+The server runs on `http://127.0.0.1:11435`. You can change this in settings. It only accepts requests from Obsidian that carry the access token it keeps in `.vizier_token` in the plugin folder, created on first start.
 
 ## Article fetching
 

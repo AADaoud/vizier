@@ -4,12 +4,19 @@ Vizier server — YouTube transcripts, Wikipedia lookup, and optional OCR assist
 
 Install: pip install youtube-transcript-api "wikipedia-api>=0.12"
 Optional (OCR assist only): pip install easyocr pillow
-Run:     python3 vizier_server.py [--port 11435]
+Run:     python3 vizier_server.py [--port 11435] [--token-file PATH]
+
+Every route except /health needs the access token in the X-Vizier-Token
+header. The token lives in .vizier_token next to this script (created on first
+start); the plugin reads it from there.
 """
 
 import argparse
 import base64
+import hmac
 import json
+import os
+import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -19,10 +26,29 @@ DEFAULT_PORT = 11435
 # it from Obsidian; any other web page open on this machine is refused.
 ALLOWED_ORIGIN = 'app://obsidian.md'
 
+# Access token, loaded at start (see load_token).
+TOKEN = ''
+
 # Largest request body accepted (an OCR image, base64-encoded).
 MAX_BODY_BYTES = 32 * 1024 * 1024
 
 _ocr_reader = None
+
+
+def load_token(path: str) -> str:
+    """Read the access token, creating it (owner-only) on first start."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            token = f.read().strip()
+        if token:
+            return token
+    except FileNotFoundError:
+        pass
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(token)
+    return token
 
 
 def get_ocr_reader():
@@ -43,6 +69,14 @@ class Handler(BaseHTTPRequestHandler):
         if origin is None or origin == ALLOWED_ORIGIN:
             return True
         self._reply(403, {'error': 'origin not allowed'})
+        return False
+
+    def _token_ok(self) -> bool:
+        """True when the request carries the access token; otherwise replies 401."""
+        sent = self.headers.get('X-Vizier-Token', '')
+        if TOKEN and hmac.compare_digest(sent.encode(), TOKEN.encode()):
+            return True
+        self._reply(401, {'error': 'missing or wrong access token'})
         return False
 
     def _read_body(self):
@@ -70,10 +104,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self._origin_allowed():
             return
         parsed = urlparse(self.path)
+        if parsed.path == '/health':
+            self._reply(200, {'status': 'ok'})
+            return
+        if not self._token_ok():
+            return
         if parsed.path == '/transcript':
             self._handle_transcript(parsed)
-        elif parsed.path == '/health':
-            self._reply(200, {'status': 'ok'})
         elif parsed.path == '/models/status':
             self._handle_models_status()
         elif parsed.path == '/wiki/search':
@@ -85,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._origin_allowed():
+            return
+        if not self._token_ok():
             return
         path_part = urlparse(self.path).path
         if path_part == '/ocr':
@@ -238,7 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Origin', ALLOWED_ORIGIN)
         self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Vizier-Token')
 
     def _reply(self, status: int, body: dict) -> None:
         data = json.dumps(body).encode()
@@ -253,7 +292,10 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Vizier local server')
     parser.add_argument('--port', type=int, default=DEFAULT_PORT)
-    port = parser.parse_args().port
+    parser.add_argument('--token-file', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '.vizier_token'))
+    args = parser.parse_args()
+    port = args.port
+    TOKEN = load_token(args.token_file)
     # Threaded, so a slow page fetch or OCR run does not block /health.
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True

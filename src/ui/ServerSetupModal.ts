@@ -1,9 +1,9 @@
-import { App, Modal, Notice, FileSystemAdapter, requestUrl } from 'obsidian';
+import { App, Modal, Notice, FileSystemAdapter } from 'obsidian';
 import { type ChildProcess, spawn, type SpawnOptions } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../utils/logger';
-import { serverPort, type EnsureServerResult } from '../server_lifecycle';
+import { serverPort, serverRequest, type EnsureServerResult } from '../server_lifecycle';
 
 const _proc = (globalThis as Record<string, unknown>)['process'] as { env: Record<string, string>; platform?: string } | undefined;
 const IS_WINDOWS = _proc?.platform === 'win32';
@@ -93,10 +93,7 @@ export class TranscriptServerManager {
 	/** Check if the server is reachable at the given URL. */
 	async isServerReachable(serverUrl: string): Promise<boolean> {
 		try {
-			const res = await requestUrl({
-				url: `${serverUrl}/health`,
-				throw: false,
-			});
+			const res = await serverRequest(serverUrl, '/health', { timeoutMs: 5_000 });
 			// Any response (even 500) means the server is up
 			return res.status > 0;
 		} catch {
@@ -414,7 +411,7 @@ export class ModelDownloadModal extends Modal {
 
 			// Trigger model download (non-blocking — server returns 202 immediately)
 			try {
-				await requestUrl({ url: `${this.serverUrl}/models/download`, method: 'POST', throw: false });
+				await serverRequest(this.serverUrl, '/models/download', { method: 'POST' });
 			} catch { /* ignore */ }
 
 			// Poll for completion every 5 s
@@ -429,7 +426,7 @@ export class ModelDownloadModal extends Modal {
 	private async pollStatus(spinner: HTMLElement, statusEl: HTMLElement): Promise<void> {
 		this.pollCount++;
 		try {
-			const res = await requestUrl({ url: `${this.serverUrl}/models/status`, throw: false });
+			const res = await serverRequest(this.serverUrl, '/models/status');
 			if (res.status === 200) {
 				const data = res.json as { cached?: boolean };
 				if (data.cached) {

@@ -9,7 +9,8 @@ import { sanitizeFilename, sanitizeTag, buildYamlTags, today } from '../utils/no
 import { prepareImageForVision, prepareImageBands, mergeBandTranscriptions } from '../utils/image';
 import { AIAgentSettings } from '../settings';
 import type { CommandCategory } from './categories';
-import { ensureVizierServer } from '../server_lifecycle';
+import { ensureVizierServer, serverRequest } from '../server_lifecycle';
+import { TIMEOUTS } from '../utils/timeout';
 
 export interface SlashCommand {
 	id: string;
@@ -300,15 +301,7 @@ async function fetchAndSummarizeYouTube(url: string, model: string, config: Comm
 		throw new Error('TRANSCRIPT_SERVER_UNREACHABLE');
 	}
 
-	let response: Awaited<ReturnType<typeof requestUrl>>;
-	try {
-		response = await requestUrl({
-			url: `${config.serverUrl}/transcript?video_id=${encodeURIComponent(videoId)}`,
-			throw: false,
-		});
-	} catch {
-		throw new Error('TRANSCRIPT_SERVER_UNREACHABLE');
-	}
+	const response = await serverRequest(config.serverUrl, `/transcript?video_id=${encodeURIComponent(videoId)}`, { timeoutMs: TIMEOUTS.serverOcr });
 	if (response.status === 0) {
 		throw new Error('TRANSCRIPT_SERVER_UNREACHABLE');
 	}
@@ -994,13 +987,7 @@ async function fetchOcrHint(base64Image: string, serverUrl: string): Promise<str
 	try {
 		const ensured = await ensureVizierServer(serverUrl);
 		if (ensured === 'offline' || ensured === 'no-setup') return '';
-		const res = await requestUrl({
-			url: `${serverUrl}/ocr`,
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ image: base64Image }),
-			throw: false,
-		});
+		const res = await serverRequest(serverUrl, '/ocr', { method: 'POST', json: { image: base64Image }, timeoutMs: TIMEOUTS.serverOcr });
 		if (res.status !== 200) return '';
 		return (res.json as { text?: string }).text ?? '';
 	} catch {
