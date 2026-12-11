@@ -102,4 +102,37 @@ describe.skipIf(!hasPython)('vizier_server.py', () => {
 		again.kill();
 		expect(fs.readFileSync(tokenFile, 'utf-8').trim()).toBe(token);
 	});
+
+	describe('when the internet cannot be reached', () => {
+		let offline: ChildProcess | null = null;
+		let offBase = '';
+		const get = async (p: string) => {
+			const r = await fetch(`${offBase}${p}`, { headers: { 'X-Vizier-Token': token } });
+			return { status: r.status, error: ((await r.json()) as { error?: string }).error ?? '' };
+		};
+
+		beforeAll(async () => {
+			const port = await freePort();
+			offBase = `http://127.0.0.1:${port}`;
+			offline = spawn('python3', [SCRIPT, '--port', String(port), '--token-file', tokenFile], {
+				env: { ...process.env, PYTHONPATH: path.resolve(__dirname, 'fixtures', 'offline_libs') },
+			});
+			await new Promise<void>(r => offline?.stdout?.on('data', (d: Buffer) => { if (d.toString().includes('running on')) r(); }));
+		});
+		afterAll(() => { offline?.kill(); });
+
+		it.each([
+			['/wiki/search?q=Ada', 'Wikipedia'],
+			['/wiki/page?title=Ada', 'Wikipedia'],
+			['/transcript?video_id=abc', 'YouTube'],
+		])('%s answers 502 naming %s, without the raw exception', async (p, service) => {
+			const r = await get(p);
+			expect(r.status).toBe(502);
+			expect(r.error).toBe(`Could not reach ${service}. Check the internet connection and try again.`);
+		});
+
+		it('other upstream errors keep their message', async () => {
+			expect(await get('/transcript?video_id=nosubs')).toEqual({ status: 500, error: 'Subtitles are disabled for this video' });
+		});
+	});
 });

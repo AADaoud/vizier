@@ -35,6 +35,16 @@ MAX_BODY_BYTES = 32 * 1024 * 1024
 _ocr_reader = None
 
 
+_NETWORK_ERROR_NAMES = ('ConnectionError', 'ConnectError', 'ProxyError', 'Timeout', 'TimeoutError')
+
+
+def is_network_error(e: BaseException) -> bool:
+    """True for a failure to reach the internet, whichever HTTP library raised it."""
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    return any(any(n in cls.__name__ for n in _NETWORK_ERROR_NAMES) for cls in type(e).__mro__)
+
+
 def load_token(path: str) -> str:
     """Read the access token, creating it (owner-only) on first start."""
     try:
@@ -147,7 +157,7 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError:
             self._reply(503, {'error': 'youtube-transcript-api not installed. Run "Vizier: Setup / start Vizier server" to install dependencies.'})
         except Exception as e:
-            self._reply(500, {'error': str(e)})
+            self._upstream_failed(e, 'YouTube')
 
     def _handle_ocr(self) -> None:
         body = self._read_body()
@@ -199,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError:
             self._reply(503, {'error': 'wikipedia-api not installed. Run: pip install wikipedia-api'})
         except Exception as e:
-            self._reply(500, {'error': str(e)})
+            self._upstream_failed(e, 'Wikipedia')
 
     def _handle_wiki_page(self, parsed) -> None:
         title = parse_qs(parsed.query).get('title', [None])[0]
@@ -245,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError:
             self._reply(503, {'error': 'wikipedia-api not installed. Run: pip install wikipedia-api'})
         except Exception as e:
-            self._reply(500, {'error': str(e)})
+            self._upstream_failed(e, 'Wikipedia')
 
     def _handle_models_status(self) -> None:
         import os
@@ -272,6 +282,12 @@ class Handler(BaseHTTPRequestHandler):
 
         threading.Thread(target=download, daemon=True).start()
         self._reply(202, {'status': 'downloading'})
+
+    def _upstream_failed(self, e: Exception, service: str) -> None:
+        if is_network_error(e):
+            self._reply(502, {'error': f'Could not reach {service}. Check the internet connection and try again.'})
+        else:
+            self._reply(500, {'error': str(e)})
 
     def _cors_headers(self) -> None:
         self.send_header('Access-Control-Allow-Origin', ALLOWED_ORIGIN)

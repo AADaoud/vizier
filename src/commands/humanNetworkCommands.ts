@@ -172,17 +172,39 @@ async function checkWikiServer(serverUrl: string): Promise<WikiServerStatus> {
 	return 'ok';
 }
 
+/** Why a Wikipedia request failed, from the server's answer. */
+function wikiFailure(what: string, res: { status: number; json: unknown }): string {
+	if (res.status === 0) return SERVER_OFFLINE_MSG;
+	const err = (res.json as { error?: string } | null)?.error;
+	return err ?? `Wikipedia ${what} failed (HTTP ${res.status}).`;
+}
+
 async function wikiSearch(serverUrl: string, query: string): Promise<WikiSearchResult[]> {
 	const response = await serverRequest(serverUrl, `/wiki/search?q=${encodeURIComponent(query)}&limit=8`);
-	if (response.status !== 200) return [];
+	// A failed lookup is an error, never "no results".
+	if (response.status !== 200) throw new Error(wikiFailure('search', response));
 	const data = response.json as { results?: WikiSearchResult[] };
 	return data.results ?? [];
 }
 
-async function wikiPage(serverUrl: string, title: string): Promise<WikiPageData | null> {
+async function wikiPage(serverUrl: string, title: string): Promise<WikiPageData> {
 	const response = await serverRequest(serverUrl, `/wiki/page?title=${encodeURIComponent(title)}`);
-	if (response.status !== 200) return null;
+	if (response.status !== 200) throw new Error(wikiFailure('page lookup', response));
 	return response.json as WikiPageData;
+}
+
+/**
+ * Run a Wikipedia step. Interactive callers get the failure as a chat
+ * message and `null`; agent callers get it thrown, so the tool reports it.
+ */
+async function wikiStep<T>(step: Promise<T>, interactive: boolean, replaceMessage: AddMessage): Promise<T | null> {
+	try {
+		return await step;
+	} catch (err) {
+		if (!interactive) throw err;
+		replaceMessage('assistant', err instanceof Error ? err.message : String(err));
+		return null;
+	}
 }
 
 function splitComma(val: string): string[] {
@@ -310,7 +332,8 @@ export async function executeCreatePerson(
 
 	if (!await wikiServerReady(config.serverUrl, interactive, replaceMessage)) return;
 
-	const results = await wikiSearch(config.serverUrl, name);
+	const results = await wikiStep(wikiSearch(config.serverUrl, name), interactive, replaceMessage);
+	if (!results) return;
 
 	const selection = await selectWikiResult(app, results, name, interactive);
 	if (!selection) {
@@ -343,11 +366,8 @@ export async function executeCreatePerson(
 		};
 	} else {
 		replaceMessage('assistant', `Fetching page data for **${selection.title}**…`);
-		const pageData = await wikiPage(config.serverUrl, selection.title);
-		if (!pageData) {
-			replaceMessage('assistant', 'Failed to fetch Wikipedia page data.');
-			return;
-		}
+		const pageData = await wikiStep(wikiPage(config.serverUrl, selection.title), interactive, replaceMessage);
+		if (!pageData) return;
 
 		replaceMessage('assistant', 'Structuring data with AI…');
 		const structured = await callOllamaStructured<PersonStructured>({
@@ -418,7 +438,8 @@ export async function executeCreateEvent(
 
 	if (!await wikiServerReady(config.serverUrl, interactive, replaceMessage)) return;
 
-	const results = await wikiSearch(config.serverUrl, title);
+	const results = await wikiStep(wikiSearch(config.serverUrl, title), interactive, replaceMessage);
+	if (!results) return;
 
 	const selection = await selectWikiResult(app, results, title, interactive);
 	if (!selection) {
@@ -451,11 +472,8 @@ export async function executeCreateEvent(
 		};
 	} else {
 		replaceMessage('assistant', `Fetching page data for **${selection.title}**…`);
-		const pageData = await wikiPage(config.serverUrl, selection.title);
-		if (!pageData) {
-			replaceMessage('assistant', 'Failed to fetch Wikipedia page data.');
-			return;
-		}
+		const pageData = await wikiStep(wikiPage(config.serverUrl, selection.title), interactive, replaceMessage);
+		if (!pageData) return;
 
 		replaceMessage('assistant', 'Structuring data with AI…');
 		const structured = await callOllamaStructured<EventStructured>({
@@ -879,7 +897,8 @@ export async function executeCreateEntity(
 
 	if (!await wikiServerReady(config.serverUrl, interactive, replaceMessage)) return;
 
-	const results = await wikiSearch(config.serverUrl, name);
+	const results = await wikiStep(wikiSearch(config.serverUrl, name), interactive, replaceMessage);
+	if (!results) return;
 	const selection = await selectWikiResult(app, results, name, interactive);
 	if (!selection) { replaceMessage('assistant', 'Cancelled.'); return; }
 
@@ -892,8 +911,8 @@ export async function executeCreateEntity(
 		note = { type: entityType, name, description, wikipedia: '', related: [], tags: [entityType] };
 	} else {
 		replaceMessage('assistant', `Fetching page data for **${selection.title}**…`);
-		const pageData = await wikiPage(config.serverUrl, selection.title);
-		if (!pageData) { replaceMessage('assistant', 'Failed to fetch Wikipedia page data.'); return; }
+		const pageData = await wikiStep(wikiPage(config.serverUrl, selection.title), interactive, replaceMessage);
+		if (!pageData) return;
 
 		replaceMessage('assistant', 'Structuring data with AI…');
 		const structured = await callOllamaStructured<EntityStructured>({

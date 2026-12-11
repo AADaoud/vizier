@@ -289,6 +289,9 @@ export async function runAgentLoop(
 	// against an offline server).
 	const consecutiveFailures = new Map<string, number>();
 	const FAILURE_BREAK_AT = 2;
+	// Tools the failure-breaker stopped. They stay stopped for the rest of the
+	// request, including the verifier's corrective round.
+	const stoppedTools = new Set<string>();
 	let round = 0;
 	let forceProseRound = false; // set by loop-breaker
 
@@ -407,6 +410,7 @@ export async function runAgentLoop(
 					const n = (consecutiveFailures.get(call.name) ?? 0) + 1;
 					consecutiveFailures.set(call.name, n);
 					if (n >= FAILURE_BREAK_AT) {
+						stoppedTools.add(call.name);
 						dbg.log(`Failure-breaker fired: ${call.name} failed ${n}x`, { last_error: result.output.slice(0, 300) });
 						forceProseRound = true;
 						toolResultLines.push(`[SYSTEM] The tool "${call.name}" has now failed ${n} times in a row. STOP calling it. Report the error to the user and suggest what they can do about it.`);
@@ -479,6 +483,10 @@ export async function runAgentLoop(
 					for (const call of fix.calls.slice(0, 5)) {
 						if (aborted()) return; // Stop also halts the correction
 						if (validateParams(call)) continue;
+						if (stoppedTools.has(call.name)) {
+							fixResults.push(`TOOL ${call.name} SKIPPED: it failed repeatedly earlier in this request and was stopped.`);
+							continue;
+						}
 						onEvent({ type: 'tool_start', name: call.name, params: call.params });
 						const r = await runTool(call);
 						onEvent({ type: 'tool_result', name: call.name, preview: r.output.slice(0, 120).replace(/\n/g, ' '), output: r.output.slice(0, 4000), ok: r.ok, duration_ms: r.duration_ms });
