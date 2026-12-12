@@ -436,7 +436,7 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 							if (last?.role === 'assistant') {
 								const chips = (last.toolChips ?? []).map(c =>
 									c.name === event.name && c.status === 'running'
-										? { ...c, status: event.ok ? 'done' : 'error', preview: event.preview, output: event.output, duration_ms: event.duration_ms } as ToolChip
+										? { ...c, status: event.ok ? 'done' : 'error', preview: event.preview, output: event.output, duration_ms: event.duration_ms } satisfies ToolChip
 										: c
 								);
 								return [...prev.slice(0, -1), { ...last, toolChips: chips }];

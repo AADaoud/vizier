@@ -122,7 +122,7 @@ async function maybeCompact(
 		const summary = await callStructured<CompactionSummary>(
 			cfg,
 			'utility',
-			CompactionSummarySchema as Record<string, unknown>,
+			CompactionSummarySchema,
 			[
 				...messages.filter(m => m.role === 'system').slice(0, 1), // just the preamble
 				{
@@ -257,7 +257,7 @@ export async function runAgentLoop(
 	// Assemble the conversation so far
 	let messages: LLMMessage[] = [
 		...systemMessages,
-		...history.map(m => ({ role: m.role, content: m.content } as LLMMessage)),
+		...history.map(m => ({ role: m.role, content: m.content })),
 		{ role: 'user', content: userMessage },
 	];
 
@@ -320,7 +320,7 @@ export async function runAgentLoop(
 				toolList = await callStructured<ToolCallList>(
 					cfg,
 					'default',
-					ToolCallListSchema as Record<string, unknown>,
+					ToolCallListSchema,
 					messages,
 					{ temperature: 0 }
 				);
@@ -478,7 +478,7 @@ export async function runAgentLoop(
 					// research role (stronger model than the one that erred)
 					const fix = await callStructured<ToolCallList>(
 						cfg, 'research',
-						ToolCallListSchema as Record<string, unknown>,
+						ToolCallListSchema,
 						messages, { temperature: 0 }
 					);
 

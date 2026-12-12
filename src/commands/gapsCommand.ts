@@ -79,7 +79,7 @@ export async function executeGaps(
 	try {
 		const report = await callStructured<GapReport>(
 			cfg, 'research',
-			GapReportSchema as Record<string, unknown>,
+			GapReportSchema,
 			[{
 				role: 'user',
 				content: [

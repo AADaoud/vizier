@@ -111,7 +111,7 @@ export async function distillSkill(
 	try {
 		const draft = await callStructured<SkillDraft>(
 			cfg, 'utility',
-			SkillDraftSchema as Record<string, unknown>,
+			SkillDraftSchema,
 			[{
 				role: 'user',
 				content: [

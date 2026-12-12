@@ -68,7 +68,7 @@ export default class VizierPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			this.registerInterval(window.setTimeout(() => {
 				void warmCapabilities(buildLLMConfig(this.settings));
-			}, CAPABILITY_WARM_DELAY) as unknown as number);
+			}, CAPABILITY_WARM_DELAY));
 		});
 
 		// ── Phase 3: give agent tools access to shared context ────────
@@ -112,7 +112,7 @@ export default class VizierPlugin extends Plugin {
 							console.warn('[Vizier] background vault reindex failed:', err);
 						});
 				};
-				this.registerInterval(window.setTimeout(startReindex, REINDEX_STARTUP_DELAY) as unknown as number);
+				this.registerInterval(window.setTimeout(startReindex, REINDEX_STARTUP_DELAY));
 			});
 
 			// Keep vault index up to date on file changes
@@ -264,7 +264,7 @@ export default class VizierPlugin extends Plugin {
 				void schedulerTick(this.app, this.settings, pluginDir, this.memoryManager)
 					.catch((err: unknown) => { if (!(err instanceof BusyError)) console.warn('[Vizier] scheduler tick failed:', err); });
 			};
-			this.registerInterval(window.setTimeout(tick, STARTUP_DELAY) as unknown as number);
+			this.registerInterval(window.setTimeout(tick, STARTUP_DELAY));
 			this.registerInterval(window.setInterval(tick, TICK_MS));
 
 			this.addCommand({

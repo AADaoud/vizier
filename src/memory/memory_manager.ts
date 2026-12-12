@@ -243,7 +243,7 @@ export class MemoryManager {
 		try {
 			const result = await callStructured<MemoryExtraction>(
 				cfg, 'utility',
-				MemoryExtractionSchema as Record<string, unknown>,
+				MemoryExtractionSchema,
 				[{ role: 'user', content: prompt }]
 			);
 
@@ -298,7 +298,7 @@ export class MemoryManager {
 			try {
 				const decision = await callStructured<DedupDecision>(
 					cfg, 'utility',
-					DedupDecisionSchema as Record<string, unknown>,
+					DedupDecisionSchema,
 					[{
 						role: 'user',
 						content: [
@@ -367,7 +367,7 @@ export class MemoryManager {
 				try {
 					const decision = await callStructured<DedupDecision>(
 						cfg, 'utility',
-						DedupDecisionSchema as Record<string, unknown>,
+						DedupDecisionSchema,
 						[{
 							role: 'user',
 							content: `Are these memory entries duplicates?\n\nA: "${a.text}"\nB: "${b.text}"`,

@@ -40,7 +40,7 @@ export async function verifyRun(
 ): Promise<VerifierVerdict> {
 	return callStructured<VerifierVerdict>(
 		cfg, 'utility',
-		VerifierVerdictSchema as Record<string, unknown>,
+		VerifierVerdictSchema,
 		[{
 			role: 'user',
 			content: [

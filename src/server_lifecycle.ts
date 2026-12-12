@@ -68,7 +68,7 @@ export interface ServerRequestOptions {
 	timeoutMs?: number;
 }
 
-const NO_ANSWER = { status: 0, json: {}, text: '', arrayBuffer: new ArrayBuffer(0), headers: {} } as unknown as RequestUrlResponse;
+const NO_ANSWER = { status: 0, json: {}, text: '', arrayBuffer: new ArrayBuffer(0), headers: {} };
 
 /**
  * Call the local Vizier server with its access token. Never throws: a server
