@@ -127,7 +127,7 @@ async function runContradictionScanOnce(
 		try {
 			report = await callStructured<ContradictionReport>(
 				cfg, 'utility',
-				ContradictionReportSchema as Record<string, unknown>,
+				ContradictionReportSchema,
 				[{
 					role: 'user',
 					content: [

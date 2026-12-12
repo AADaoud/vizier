@@ -195,7 +195,7 @@ export async function extractClaimsFromText(
 	const cfg = buildLLMConfig(settings);
 	return callStructured<ClaimList>(
 		cfg, 'utility',
-		ClaimListSchema as Record<string, unknown>,
+		ClaimListSchema,
 		[{
 			role: 'user',
 			content: [

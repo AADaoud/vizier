@@ -188,7 +188,7 @@ async function intake(
 			onProgress?.(`Triaging: ${item.title.slice(0, 60)}…`);
 			const triage = await callStructured<TriageResult>(
 				cfg, 'utility',
-				TriageResultSchema as Record<string, unknown>,
+				TriageResultSchema,
 				[{
 					role: 'user',
 					content: [
