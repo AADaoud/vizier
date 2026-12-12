@@ -1,15 +1,18 @@
-import { App, TFile, requestUrl } from 'obsidian';
+import { App, requestUrl } from 'obsidian';
+import { withTimeout, TIMEOUTS } from '../utils/timeout';
 import { callOllama, callOllamaStructured } from '../utils/ollama';
 import { callStructured, callStreamingCollect, buildLLMConfig } from '../llm_core';
 import { mapReduceSummarize } from '../utils/chunking';
 import { Prompts } from '../prompts';
 import { ClipLearnModal } from '../ui/ClipLearnModal';
 import { HandwritingReviewModal } from '../ui/HandwritingReviewModal';
-import { sanitizeFilename, sanitizeTag, buildYamlTags, today } from '../utils/noteBuilder';
+import { sanitizeFilename, sanitizeTag, buildYamlTags, today, saveNewNote } from '../utils/noteBuilder';
+import { confirmEditModal } from '../ui/EditDiffModal';
+export { lineDiff } from '../utils/diff';
 import { prepareImageForVision, prepareImageBands, mergeBandTranscriptions } from '../utils/image';
 import { AIAgentSettings } from '../settings';
 import type { CommandCategory } from './categories';
-import { ensureVizierServer } from '../server_lifecycle';
+import { ensureVizierServer, serverRequest } from '../server_lifecycle';
 
 export interface SlashCommand {
 	id: string;
@@ -126,6 +129,13 @@ export const SLASH_COMMANDS: SlashCommand[] = [
 		label: '/link',
 		description: 'Link two entities — e.g. /link Person | Event or /link A | B | relationship',
 		template: '/link ',
+		category: 'humanNetwork',
+	},
+	{
+		id: 'unlink',
+		label: '/unlink',
+		description: 'Remove a link from both notes — e.g. /unlink Person | Event',
+		template: '/unlink ',
 		category: 'humanNetwork',
 	},
 	{
@@ -300,15 +310,7 @@ async function fetchAndSummarizeYouTube(url: string, model: string, config: Comm
 		throw new Error('TRANSCRIPT_SERVER_UNREACHABLE');
 	}
 
-	let response: Awaited<ReturnType<typeof requestUrl>>;
-	try {
-		response = await requestUrl({
-			url: `${config.serverUrl}/transcript?video_id=${encodeURIComponent(videoId)}`,
-			throw: false,
-		});
-	} catch {
-		throw new Error('TRANSCRIPT_SERVER_UNREACHABLE');
-	}
+	const response = await serverRequest(config.serverUrl, `/transcript?video_id=${encodeURIComponent(videoId)}`, { timeoutMs: TIMEOUTS.serverOcr });
 	if (response.status === 0) {
 		throw new Error('TRANSCRIPT_SERVER_UNREACHABLE');
 	}
@@ -330,14 +332,14 @@ async function fetchAndSummarizeArticle(url: string, model: string, ollamaUrl: s
 	let jinaError: Error | null = null;
 	try {
 		const jinaUrl = `https://r.jina.ai/${url}`;
-		const response = await requestUrl({
+		const response = await withTimeout(requestUrl({
 			url: jinaUrl,
 			headers: {
 				'Accept': 'text/plain',
 				'X-Return-Format': 'markdown',
 			},
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'Jina');
 		if (response.status === 429) throw new Error('Jina rate limit reached (20 requests/minute). Wait a moment and try again.');
 		if (response.status >= 400) throw new Error(`Could not retrieve article (HTTP ${response.status}). The page may be blocked or unavailable.`);
 		const text = response.text.trim();
@@ -352,7 +354,7 @@ async function fetchAndSummarizeArticle(url: string, model: string, ollamaUrl: s
 
 	// Jina failed — fall back to raw HTML fetch
 	onStatus?.('Jina unavailable — fetching raw HTML…');
-	const rawRes = await requestUrl({ url, throw: false });
+	const rawRes = await withTimeout(requestUrl({ url, throw: false }), TIMEOUTS.web, 'The page');
 	if (rawRes.status === 0 || rawRes.status >= 400) {
 		throw jinaError;
 	}
@@ -428,11 +430,11 @@ export async function executeWrite(
 	}
 	const prefix = folderPath === '/' || folderPath === '' ? '' : `${folderPath}/`;
 
-	// Always create a new file — find an unused name if needed
-	let filePath = `${prefix}${sanitized}.md`;
-	for (let i = 2; i <= 10; i++) {
-		if (!app.vault.getAbstractFileByPath(filePath)) break;
-		filePath = `${prefix}${sanitized}-${i}.md`;
+	// Never write a second copy of a note (OQ-20): point to the one there is.
+	const filePath = `${prefix}${sanitized}.md`;
+	if (app.vault.getAbstractFileByPath(filePath)) {
+		replaceMessage('assistant', `**[[${sanitized}]]** already exists at \`${filePath}\`. No new note written. Open it and use \`/edit\` to change it.`);
+		return;
 	}
 
 	const tags = [...(result.tags ?? []), 'ai'].map(sanitizeTag).filter(t => t.length > 0);
@@ -458,7 +460,9 @@ export async function executeEdit(
 	addMessage: AddMessage,
 	replaceMessage: ReplaceMessage,
 	model: string,
-	config: CommandConfig
+	config: CommandConfig,
+	confirm: (noteName: string, before: string, after: string) => Promise<boolean> =
+		(n, b, a) => confirmEditModal(app, n, b, a),
 ): Promise<void> {
 	const instruction = args.trim();
 	if (!instruction) {
@@ -478,7 +482,16 @@ export async function executeEdit(
 			model,
 			messages: [{ role: 'user', content: Prompts.editNote(instruction, content) }],
 		});
-		replaceMessage('assistant', 'Writing changes…');
+		if (edited === content) {
+			replaceMessage('assistant', `No changes suggested for **[[${file.basename}]]**.`);
+			return;
+		}
+		// Show the change and ask before writing (OQ-5).
+		replaceMessage('assistant', 'Review the change…');
+		if (!await confirm(file.basename, content, edited)) {
+			replaceMessage('assistant', `Cancelled. **[[${file.basename}]]** was not changed.`);
+			return;
+		}
 		await app.vault.modify(file, edited);
 		replaceMessage('assistant', `Updated **[[${file.basename}]]**.`);
 	} catch (err) {
@@ -515,7 +528,9 @@ export async function executeFind(
 	replaceMessage: ReplaceMessage,
 	addFindResults: AddFindResults,
 	model: string,
-	config: CommandConfig
+	config: CommandConfig,
+	/** Semantic index search, when the index is on and built (OQ-21). Returns note paths, or null to fall back. */
+	contentSearch?: (query: string) => Promise<string[] | null>,
 ): Promise<void> {
 	const query = args.trim();
 	if (!query) {
@@ -566,8 +581,18 @@ export async function executeFind(
 		}
 	}
 
-	// Pass 2: read each unmatched file ONCE, then test all terms against it
-	const unmatched = files.filter(f => !matchMap.has(f.path));
+	// Pass 2, by meaning: the semantic index covers every indexed note (OQ-21).
+	let semantic: string[] | null = null;
+	try { semantic = contentSearch ? await contentSearch(query) : null; } catch { semantic = null; }
+	if (semantic) {
+		for (const path of semantic) {
+			if (!matchMap.has(path)) matchMap.set(path, new Set(['by meaning']));
+		}
+	}
+
+	// Pass 2, by text (index off or not built yet): read each unmatched file
+	// once, up to 300 files, and test all terms against it.
+	const unmatched = semantic ? [] : files.filter(f => !matchMap.has(f.path));
 	for (const file of unmatched.slice(0, 300)) {
 		let text: string;
 		try {
@@ -656,10 +681,10 @@ const CLIP_SCHEMA = {
 /** Fetch a YouTube video's real title via the public oEmbed endpoint (no API key). */
 export async function fetchYouTubeTitle(url: string): Promise<string | null> {
 	try {
-		const resp = await requestUrl({
+		const resp = await withTimeout(requestUrl({
 			url: `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`,
 			throw: false,
-		});
+		}), TIMEOUTS.web, 'YouTube');
 		if (resp.status === 200) {
 			const data = resp.json as { title?: string };
 			return data.title?.trim() || null;
@@ -756,18 +781,10 @@ export async function executeClip(
 
 	replaceMessage('assistant', 'Writing to file…');
 	try {
-		const folderExists = app.vault.getAbstractFileByPath(clipsFolder);
-		if (!folderExists) {
-			await app.vault.createFolder(clipsFolder);
-		}
-		const filePath = `${clipsFolder}/${filename}.md`;
-		const existing = app.vault.getAbstractFileByPath(filePath);
-		if (existing instanceof TFile) {
-			await app.vault.modify(existing, noteContent);
-		} else {
-			await app.vault.create(filePath, noteContent);
-		}
-		replaceMessage('assistant', `Saved to **[[${filename}]]**`);
+		// A clip with the same name is saved beside the old one, never over it (OQ-8).
+		const filePath = await saveNewNote(app, clipsFolder, filename, noteContent);
+		const savedName = filePath.replace(/^.*\//, '').replace(/\.md$/, '');
+		replaceMessage('assistant', `Saved to **[[${savedName}]]**`);
 
 		// Entity extraction (async, non-blocking for the user message already shown)
 		if (settings) {
@@ -837,18 +854,10 @@ export async function executeClipLearn(
 	const noteContent = `---\ntype: clip\nsource: "${url}"\ncreated: ${date}\ntags:\n${yamlTags}\n---\n\n${summary}`;
 
 	replaceMessage('assistant', 'Writing to file…');
+	let filePath: string;
 	try {
-		const folderExists = app.vault.getAbstractFileByPath(clipsFolder);
-		if (!folderExists) {
-			await app.vault.createFolder(clipsFolder);
-		}
-		const filePath = `${clipsFolder}/${filename}.md`;
-		const existing = app.vault.getAbstractFileByPath(filePath);
-		if (existing instanceof TFile) {
-			await app.vault.modify(existing, noteContent);
-		} else {
-			await app.vault.create(filePath, noteContent);
-		}
+		// A clip with the same name is saved beside the old one, never over it (OQ-8).
+		filePath = await saveNewNote(app, clipsFolder, filename, noteContent);
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		replaceMessage('assistant', `Failed to save note: ${msg}`);
@@ -859,10 +868,11 @@ export async function executeClipLearn(
 	if (settings) {
 		try {
 			const { runEntityExtraction } = await import('./entityExtraction');
-			await runEntityExtraction(summary, `${clipsFolder}/${filename}.md`, app, addMessage, model, config, settings);
+			await runEntityExtraction(summary, filePath, app, addMessage, model, config, settings);
 		} catch { /* best-effort */ }
 	}
 
+	const savedName = filePath.replace(/^.*\//, '').replace(/\.md$/, '');
 	replaceMessage('assistant', 'Generating study guide…');
 	let studyGuide: string;
 	try {
@@ -873,7 +883,7 @@ export async function executeClipLearn(
 		});
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
-		replaceMessage('assistant', `Saved to **[[${filename}]]** — but failed to generate study guide: ${msg}`);
+		replaceMessage('assistant', `Saved to **[[${savedName}]]** — but failed to generate study guide: ${msg}`);
 		return;
 	}
 
@@ -892,7 +902,7 @@ export async function executeClipLearn(
 	}
 
 	replaceMessage('assistant', chatParts.join('\n'));
-	addMessage('assistant', `Saved to **[[${filename}]]**`);
+	addMessage('assistant', `Saved to **[[${savedName}]]**`);
 
 	new ClipLearnModal(app, meta.title, studyGuide).open();
 }
@@ -994,13 +1004,7 @@ async function fetchOcrHint(base64Image: string, serverUrl: string): Promise<str
 	try {
 		const ensured = await ensureVizierServer(serverUrl);
 		if (ensured === 'offline' || ensured === 'no-setup') return '';
-		const res = await requestUrl({
-			url: `${serverUrl}/ocr`,
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ image: base64Image }),
-			throw: false,
-		});
+		const res = await serverRequest(serverUrl, '/ocr', { method: 'POST', json: { image: base64Image }, timeoutMs: TIMEOUTS.serverOcr });
 		if (res.status !== 200) return '';
 		return (res.json as { text?: string }).text ?? '';
 	} catch {

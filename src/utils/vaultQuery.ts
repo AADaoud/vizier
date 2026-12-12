@@ -29,21 +29,27 @@ export function getEntityNotes(app: App, folders: string[]): TFile[] {
 }
 
 export function findEntityByName(app: App, name: string, folders?: string[]): TFile | null {
+	return findEntitiesByName(app, name, folders)[0] ?? null;
+}
+
+/** Every note whose file name, `name`/`title` or alias equals `name` (case ignored). */
+export function findEntitiesByName(app: App, name: string, folders?: string[]): TFile[] {
 	const lower = name.toLowerCase();
 	const folderSet = folders ? new Set(folders.filter(Boolean).map(f => f.replace(/\/$/, ''))) : null;
+	const out: TFile[] = [];
 	for (const file of app.vault.getMarkdownFiles()) {
 		if (folderSet && folderSet.size > 0) {
 			if (!matchesFolder(file.path, folderSet)) continue;
 		}
-		if (file.basename.toLowerCase() === lower) return file;
+		if (file.basename.toLowerCase() === lower) { out.push(file); continue; }
 		const fm = app.metadataCache.getFileCache(file)?.frontmatter;
 		if (!fm) continue;
 		const title = ((fm['name'] ?? fm['title'] ?? '') as string).toLowerCase();
-		if (title === lower) return file;
+		if (title === lower) { out.push(file); continue; }
 		const aliases = fm['aliases'] as unknown;
-		if (Array.isArray(aliases) && aliases.some((a: unknown) => typeof a === 'string' && a.toLowerCase() === lower)) return file;
+		if (Array.isArray(aliases) && aliases.some((a: unknown) => typeof a === 'string' && a.toLowerCase() === lower)) out.push(file);
 	}
-	return null;
+	return out;
 }
 
 /**

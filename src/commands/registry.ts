@@ -26,3 +26,7 @@ export function dispatch(id: string, args: string, ctx: CommandContext): Promise
 	const fn = _handlers.get(id);
 	return fn ? fn(args, ctx) : null;
 }
+
+export function hasHandler(id: string): boolean {
+	return _handlers.has(id);
+}

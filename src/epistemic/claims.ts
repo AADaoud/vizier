@@ -8,8 +8,7 @@
  * epistemic state machine-readable: the contradiction engine, /gaps, and the
  * verifier all operate on claims, not prose.
  *
- * Lifecycle: active → contested (a contradiction or user contests it)
- *                   → retracted (user decides it was wrong)
+ * Lifecycle: active → contested (a contradiction or user contests it).
  *
  * All frontmatter mutation goes through Obsidian's processFrontMatter so we
  * never hand-parse YAML.
@@ -19,6 +18,7 @@ import type { App, TFile } from 'obsidian';
 import { buildLLMConfig, callStructured } from '../llm_core';
 import { ClaimListSchema, type ClaimList } from '../schemas/index';
 import type { AIAgentSettings } from '../settings';
+import { localDate } from '../utils/noteBuilder';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -28,7 +28,7 @@ export type ClaimProvenance = 'primary' | 'secondary' | 'model' | 'user';
 export interface NoteClaim {
 	id: string;
 	text: string;
-	status: 'active' | 'contested' | 'retracted';
+	status: 'active' | 'contested';
 	confidence: number;
 	sources: string[];
 	created: string;          // YYYY-MM-DD
@@ -48,7 +48,7 @@ function newClaimId(): string {
 }
 
 function todayISO(): string {
-	return new Date().toISOString().slice(0, 10);
+	return localDate();
 }
 
 /** Find a note by basename (case-insensitive) or vault path. */
@@ -61,8 +61,49 @@ export function findNote(app: App, name: string): TFile | null {
 	) ?? null;
 }
 
-function isClaimArray(v: unknown): v is NoteClaim[] {
-	return Array.isArray(v) && v.every(c => typeof c === 'object' && c !== null && 'id' in c && 'text' in c);
+const PROVENANCES: readonly ClaimProvenance[] = ['primary', 'secondary', 'model', 'user'];
+
+/**
+ * A claim read from frontmatter, checked field by field (AQ-9). Claims can
+ * be edited by hand, so missing or mistyped fields get safe defaults; an
+ * entry without an id or text is not a claim and gives null.
+ */
+export function normalizeClaim(raw: unknown): NoteClaim | null {
+	if (typeof raw !== 'object' || raw === null) return null;
+	const r = raw as Record<string, unknown>;
+	if (typeof r['id'] !== 'string' || !r['id'].trim()) return null;
+	if (typeof r['text'] !== 'string' || !r['text'].trim()) return null;
+	const conf = r['confidence'];
+	const claim: NoteClaim = {
+		id: r['id'],
+		text: r['text'],
+		status: r['status'] === 'contested' ? 'contested' : 'active',
+		confidence: typeof conf === 'number' && conf >= 0 && conf <= 1 ? conf : 0.5,
+		sources: Array.isArray(r['sources']) ? r['sources'].filter((x): x is string => typeof x === 'string') : [],
+		created: typeof r['created'] === 'string' ? r['created'] : '',
+		provenance: PROVENANCES.includes(r['provenance'] as ClaimProvenance) ? r['provenance'] as ClaimProvenance : 'user',
+	};
+	if (typeof r['contested_reason'] === 'string') claim.contested_reason = r['contested_reason'];
+	return claim;
+}
+
+function readClaims(v: unknown): NoteClaim[] {
+	if (!Array.isArray(v)) return [];
+	return v.map(normalizeClaim).filter((c): c is NoteClaim => c !== null);
+}
+
+/** Change one claim in place; other entries are left exactly as they are. */
+function updateClaim(fm: Record<string, unknown>, claimId: string, change: (c: NoteClaim) => NoteClaim): NoteClaim | null {
+	const list = fm['claims'];
+	if (!Array.isArray(list)) return null;
+	let updated: NoteClaim | null = null;
+	fm['claims'] = list.map(entry => {
+		const c = normalizeClaim(entry);
+		if (!c || c.id !== claimId) return entry as unknown;
+		updated = change(c);
+		return updated;
+	});
+	return updated;
 }
 
 // ── Read API ───────────────────────────────────────────────────────────────
@@ -70,8 +111,7 @@ function isClaimArray(v: unknown): v is NoteClaim[] {
 /** Read the claims array from a note's frontmatter cache (no file I/O). */
 export function getClaims(app: App, file: TFile): NoteClaim[] {
 	const fm = app.metadataCache.getFileCache(file)?.frontmatter;
-	const raw = fm?.['claims'] as unknown;
-	return isClaimArray(raw) ? raw : [];
+	return readClaims(fm?.['claims']);
 }
 
 /** All claims across the vault, with their owning files. */
@@ -106,7 +146,8 @@ export async function addClaim(
 		provenance,
 	};
 	await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-		const existing = isClaimArray(fm['claims']) ? fm['claims'] : [];
+		// Keep every existing entry, even one that does not validate: it is the user's text.
+		const existing: unknown[] = Array.isArray(fm['claims']) ? fm['claims'] : [];
 		fm['claims'] = [...existing, claim];
 	});
 	return claim;
@@ -121,12 +162,7 @@ export async function citeClaim(
 ): Promise<NoteClaim | null> {
 	let updated: NoteClaim | null = null;
 	await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-		if (!isClaimArray(fm['claims'])) return;
-		fm['claims'] = fm['claims'].map(c => {
-			if (c.id !== claimId) return c;
-			updated = { ...c, sources: [...c.sources, source] };
-			return updated;
-		});
+		updated = updateClaim(fm, claimId, c => ({ ...c, sources: [...c.sources, source] }));
 	});
 	return updated;
 }
@@ -140,12 +176,7 @@ export async function contestClaim(
 ): Promise<NoteClaim | null> {
 	let updated: NoteClaim | null = null;
 	await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
-		if (!isClaimArray(fm['claims'])) return;
-		fm['claims'] = fm['claims'].map(c => {
-			if (c.id !== claimId) return c;
-			updated = { ...c, status: 'contested' as const, contested_reason: reason };
-			return updated;
-		});
+		updated = updateClaim(fm, claimId, c => ({ ...c, status: 'contested' as const, contested_reason: reason }));
 	});
 	return updated;
 }

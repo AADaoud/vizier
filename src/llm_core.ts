@@ -10,6 +10,7 @@
  */
 
 import { requestUrl } from 'obsidian';
+import { withTimeout, TimeoutError, TIMEOUTS } from './utils/timeout';
 import type { AIAgentSettings, ModelRole } from './settings';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -50,6 +51,16 @@ export function buildLLMConfig(settings: AIAgentSettings): LLMCoreConfig {
 		},
 		localContextWindow: settings.localContextWindow ?? 8192,
 	};
+}
+
+/**
+ * Put a model the user picked in the chat first in a role's chain. The
+ * configured models stay behind it as fallbacks. No pick → chain unchanged.
+ */
+export function withPreferredModel(cfg: LLMCoreConfig, model: string | undefined, role: ModelRole = 'default'): LLMCoreConfig {
+	if (!model) return cfg;
+	const rest = (cfg.roles[role]?.models ?? []).filter(m => m !== model);
+	return { ...cfg, roles: { ...cfg.roles, [role]: { ...cfg.roles[role], models: [model, ...rest] } } };
 }
 
 // ── Cloud vs local models ───────────────────────────────────────────────────
@@ -93,6 +104,27 @@ async function localNumCtxOption(
 	if (isCloudModel(model)) return {};
 	const win = await effectiveContextWindow(ollamaUrl, model, cfg.localContextWindow);
 	return { num_ctx: win };
+}
+
+// ── Slash-command path (AQ-3) ─────────────────────────────────────────────
+// Commands stay user-triggered and outside the agent loop, but resolve the
+// model tag and the local context size the same way as the agent.
+
+let _commandLocalCtx = 8192;
+
+/** Set from the plugin settings on load and on every save. */
+export function setCommandContextWindow(n: number): void {
+	_commandLocalCtx = n;
+}
+
+/** The installed tag for `model` and the options to send with it. */
+export async function prepareCommandModel(
+	ollamaUrl: string,
+	model: string
+): Promise<{ model: string; options: Record<string, number> }> {
+	const resolved = (await resolveModel(ollamaUrl, model)) ?? model;
+	if (isCloudModel(resolved)) return { model: resolved, options: {} };
+	return { model: resolved, options: { num_ctx: await effectiveContextWindow(ollamaUrl, resolved, _commandLocalCtx) } };
 }
 
 // ── Token estimation ──────────────────────────────────────────────────────
@@ -145,13 +177,13 @@ async function resolveContextWindow(ollamaUrl: string, model: string): Promise<n
 	//    Prefer an explicit num_ctx override (the real runtime window) over the
 	//    architecture's max context_length.
 	try {
-		const resp = await requestUrl({
+		const resp = await withTimeout(requestUrl({
 			url: `${ollamaUrl}/api/show`,
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ name: model }),
 			throw: false,
-		});
+		}), TIMEOUTS.ollamaQuick, 'Ollama');
 		if (resp.status === 200) {
 			const data = resp.json as { parameters?: string; model_info?: Record<string, unknown> };
 			const numCtx = parseNumCtx(data.parameters);
@@ -208,7 +240,7 @@ async function installedModels(ollamaUrl: string): Promise<string[]> {
 	const cached = _installed.get(ollamaUrl);
 	if (cached && Date.now() - cached.fetchedAt < INSTALLED_TTL_MS) return cached.names;
 	try {
-		const resp = await requestUrl({ url: `${ollamaUrl}/api/tags`, throw: false });
+		const resp = await withTimeout(requestUrl({ url: `${ollamaUrl}/api/tags`, throw: false }), TIMEOUTS.ollamaQuick, 'Ollama');
 		if (resp.status === 200) {
 			const data = resp.json as { models?: { name: string }[] };
 			const names = (data.models ?? []).map(m => m.name);
@@ -250,7 +282,7 @@ export async function detectCapabilities(ollamaUrl: string, model: string): Prom
 
 	let structuredOutputs = false;
 	try {
-		const resp = await requestUrl({
+		const resp = await withTimeout(requestUrl({
 			url: `${ollamaUrl}/api/chat`,
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
@@ -262,7 +294,7 @@ export async function detectCapabilities(ollamaUrl: string, model: string): Prom
 				options: { num_predict: 20 },
 			}),
 			throw: false,
-		});
+		}), TIMEOUTS.ollamaQuick, 'Ollama');
 		if (resp.status === 200) {
 			const data = resp.json as { message?: { content?: string } };
 			const parsed = JSON.parse(data.message?.content ?? '{}') as { ok?: unknown };
@@ -279,15 +311,22 @@ export function getCachedCapabilities(model: string): ModelCapabilities | null {
 	return _caps.get(model) ?? null;
 }
 
-/** Pre-warm capabilities for all models in a role config. */
+// Roles whose models answer chat requests. Embedding and vision models are
+// never probed: an embedding model cannot answer a chat request, and loading
+// a vision model just to probe it is expensive.
+const CHAT_ROLES: ModelRole[] = ['default', 'utility', 'research'];
+
+/**
+ * Pre-warm the structured-output capability cache for the chat models, one
+ * model at a time so Ollama is not asked to load several models at once.
+ */
 export async function warmCapabilities(cfg: LLMCoreConfig): Promise<void> {
 	const seen = new Set<string>();
-	for (const role of Object.values(cfg.roles)) {
-		for (const model of role.models) {
-			if (!seen.has(model)) {
-				seen.add(model);
-				void detectCapabilities(cfg.ollamaUrl, model);
-			}
+	for (const role of CHAT_ROLES) {
+		for (const model of cfg.roles[role]?.models ?? []) {
+			if (seen.has(model)) continue;
+			seen.add(model);
+			await detectCapabilities(cfg.ollamaUrl, model);
 		}
 	}
 }
@@ -379,7 +418,7 @@ export async function callStructured<T>(
 		const model = await resolveModel(ep, configured);
 		if (!model) { lastErr = new Error(`Model not installed: ${configured}`); continue; }
 		const key = `${ep}:${model}`;
-		if (inCooldown(key)) continue;
+		if (inCooldown(key)) { lastErr = new Error(`Model "${model}" is cooling down after repeated failures — try again in a few seconds`); continue; }
 
 		const caps = getCachedCapabilities(model);
 		// Optimistically use format: true until proven otherwise
@@ -416,13 +455,13 @@ export async function callStructured<T>(
 		}
 
 		try {
-			const resp = await requestUrl({
+			const resp = await withTimeout(requestUrl({
 				url: `${ep}/api/chat`,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(body),
 				throw: false,
-			});
+			}), TIMEOUTS.chat, 'Ollama');
 
 			if (resp.status === 0) throw new Error('Cannot reach Ollama. Is it running? (`ollama serve`)');
 			if (resp.status >= 400) throw new Error(`Ollama error HTTP ${resp.status}`);
@@ -476,14 +515,25 @@ export async function callStreaming(
 		const model = await resolveModel(ep, configured);
 		if (!model) { lastErr = new Error(`Model not installed: ${configured}`); continue; }
 		const key = `${ep}:${model}`;
-		if (inCooldown(key)) continue;
+		if (inCooldown(key)) { lastErr = new Error(`Model "${model}" is cooling down after repeated failures — try again in a few seconds`); continue; }
 
 		// Local models honor only the num_ctx we send; cloud models manage their own.
 		const ctxOpt = await localNumCtxOption(cfg, ep, model);
 
+		// Abort when Ollama sends nothing for TIMEOUTS.chat: before the first
+		// byte or mid-stream. Each received chunk restarts the clock.
+		const controller = new AbortController();
+		let idle: ReturnType<typeof setTimeout> | undefined;
+		const touch = () => {
+			clearTimeout(idle);
+			idle = setTimeout(() => controller.abort(new TimeoutError('Ollama', TIMEOUTS.chat)), TIMEOUTS.chat);
+		};
+
 		try {
+			touch();
 			// eslint-disable-next-line no-restricted-globals
 			const response = await fetch(`${ep}/api/chat`, {
+				signal: controller.signal,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -506,6 +556,7 @@ export async function callStreaming(
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
+				touch();
 				const chunk = decoder.decode(value, { stream: true });
 				for (const line of chunk.split('\n')) {
 					if (!line.trim()) continue;
@@ -523,8 +574,11 @@ export async function callStreaming(
 			// Zero tokens from this model — treat as failure and try next
 			markFail(key);
 		} catch (err) {
-			lastErr = err instanceof Error ? err : new Error(String(err));
+			const reason: unknown = controller.signal.aborted ? controller.signal.reason : err;
+			lastErr = reason instanceof Error ? reason : new Error(String(reason));
 			markFail(key);
+		} finally {
+			clearTimeout(idle);
 		}
 	}
 
@@ -585,13 +639,13 @@ export async function getEmbedding(
 		// Retry transient failures before marking the host dead.
 		for (let attempt = 0; attempt < EMBED_ATTEMPTS; attempt++) {
 			try {
-				const resp = await requestUrl({
+				const resp = await withTimeout(requestUrl({
 					url: `${ep}/api/embeddings`,
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
 					body: JSON.stringify({ model, prompt: text }),
 					throw: false,
-				});
+				}), TIMEOUTS.embedding, 'Ollama');
 				if (resp.status >= 400) throw new Error(`HTTP ${resp.status}`);
 				const data = resp.json as { embedding?: number[] };
 				if (!data.embedding?.length) throw new Error('Empty embedding response');
@@ -611,7 +665,7 @@ export async function getEmbedding(
 }
 
 /** Cosine similarity between two equal-length vectors. */
-export function cosineSimilarity(a: number[], b: number[]): number {
+export function cosineSimilarity(a: ArrayLike<number>, b: ArrayLike<number>): number {
 	let dot = 0, na = 0, nb = 0;
 	for (let i = 0; i < a.length; i++) {
 		dot += (a[i] ?? 0) * (b[i] ?? 0);

@@ -14,7 +14,7 @@ A local, privacy-first AI agent for Obsidian powered by [Ollama](https://ollama.
 
 Free-form chat runs through a **multi-round agent loop**: the model decides which tools to call (vault search, read/write/edit notes, fetch URLs, create entities, record claims, and more), executes them, and synthesizes an answer — citing the notes it touched with `[[wikilinks]]`. It keeps a per-model context budget, compacts long conversations, and learns reusable skills from successful multi-step sessions. Disable **Agent loop** in settings to fall back to plain single-call streaming chat.
 
-- **Memory** — durable facts about *you* (interests, positions, current reading) are extracted from conversations and surfaced in later sessions. Say `remember: <fact>` to store one directly. Backed by an embedding-ranked store; toggle with the **Memory** setting.
+- **Memory** — durable facts about *you* (interests, positions, current reading) are extracted from conversations and surfaced in later sessions. Say `remember: <fact>` to store one directly. Recall ranks memories by embedding similarity when the embedding model is available, and by word overlap otherwise. The **Memory** setting also turns on the semantic vault index; changing it takes effect after reloading Vizier.
 - **Semantic vault index** — notes are chunked and embedded so search finds meaning, not just keywords. Built in the background and kept current as you edit. Rebuild any time via **"Rebuild vault search index."**
 - **Active note** — the agent reads the note you have open only when you ask about "this note" (via a `read_active_note` tool), so an open note never silently biases unrelated requests.
 
@@ -23,7 +23,7 @@ Free-form chat runs through a **multi-round agent loop**: the model decides whic
 | Command | What it does |
 |---|---|
 | `/write <topic>` | Generate a structured note with AI-suggested filename, tags, and body |
-| `/edit <instruction>` | Edit the active note following an AI instruction |
+| `/edit <instruction>` | Edit the active note following an AI instruction; shows the change and asks before saving |
 | `/read` | Summarize or ask a question about the active note |
 | Free chat | Stream a conversation with any Ollama model |
 | Add AI abstract callout | Insert an AI-generated summary callout at the top of the active note (palette only) |
@@ -36,8 +36,7 @@ Free-form chat runs through a **multi-round agent loop**: the model decides whic
 | `/clip <url>` | Fetch, summarize, and save a URL to your Clips folder |
 | `/clip long <url>` | Clip with detailed notes — ideal for long commentaries or reads |
 | `/clip learn <url>` | Clip with detailed notes plus a study guide popup — ideal for lectures |
-| `/transcribe <file or url>` | Transcribe an audio file or podcast URL via Whisper |
-| `/ingest <path>` | Ingest a book or PDF chapter-by-chapter into your vault |
+| `/ingest <path>` | Ingest a book (Markdown or plain text) chapter-by-chapter into your vault |
 | `/handwriting` | Transcribe a photo of handwritten notes with your vision model and save as a vault note |
 
 ### Human Network
@@ -51,6 +50,7 @@ Build a knowledge graph of people, events, ideas, and entities inside your vault
 | `/idea <concept>` | Create a concept or theory note with definition and Wikipedia data |
 | `/entity <type> \| <name>` | Create a note for any entity type (organization, place, movement, etc.) |
 | `/link A \| B` | Add a bidirectional link between two entity notes |
+| `/unlink A \| B` | Remove a link (and any typed relationship) from both notes |
 | `/bridge A \| B` | Find the shortest connection path between two entities |
 | `/timeline <topic or range>` | Build a chronological timeline (e.g. `/timeline Cold War` or `/timeline 1939..1945`) |
 
@@ -143,11 +143,11 @@ These features require a small local Python server (`vizier_server.py`) that run
 ```bash
 cd <vault>/.obsidian/plugins/vizier
 python3 -m venv .venv
-.venv/bin/pip install youtube-transcript-api wikipedia-api
+.venv/bin/pip install -U "youtube-transcript-api>=1.2,<2" "wikipedia-api>=0.12,<1"
 .venv/bin/python3 vizier_server.py
 ```
 
-The server runs on `http://127.0.0.1:11435`. You can change this in settings.
+The server runs on `http://127.0.0.1:11435`. You can change this in settings. It only accepts requests from Obsidian that carry the access token it keeps in `.vizier_token` in the plugin folder, created on first start.
 
 ## Article fetching
 
@@ -172,9 +172,7 @@ Articles are fetched via [Jina AI Reader](https://jina.ai/reader/) (`r.jina.ai`)
 | Timeline folders | `Human Network/Events, Human Network/People, Human Network/Ideas` | Comma-separated folders `/timeline` searches |
 | Reflections folder | `Reflections` | Vault folder where `/weekly`, `/monthly`, and `/freewrite` save notes |
 | Books folder | `Books` | Vault folder where `/ingest` saves processed book notes |
-| Transcripts folder | `Transcripts` | Vault folder where `/transcribe` saves audio transcripts |
 | Theses folder | `Theses` | Vault folder where `/thesis` saves structured documents |
-| Whisper model | `base` | Model size for audio transcription (`tiny` / `base` / `small` / `medium`) |
 | Max notes per recluster | `100` | Maximum notes `/recluster` will process (most recent by modification date) |
 | Local model context window (num_ctx) | `8192` | Context size for **local** models; cloud models use their full window. `0` = use the model's max |
 | Model roles | per-role | Ordered fallback chains for the default / utility / research / embedding roles |
@@ -201,7 +199,7 @@ Release artifacts: `main.js`, `manifest.json`, `styles.css`.
 
 **Do I need an internet connection?**
 
-Only for `/summarize`/`/clip` (fetches the article/transcript via Jina), `/person`/`/event`/`/idea`/`/entity` (Wikipedia lookup), and `/transcribe` with a podcast URL. All AI inference runs fully offline via Ollama.
+Only for `/summarize`/`/clip` (fetches the article/transcript via Jina), and `/person`/`/event`/`/idea`/`/entity` (Wikipedia lookup). All AI inference runs fully offline via Ollama.
 
 ---
 
@@ -219,7 +217,7 @@ Make sure Python 3 is installed (`python3 --version`). If setup fails mid-way, d
 
 **OCR results are inaccurate — can I improve them?**
 
-Results depend on image quality. Ensure the photo is well-lit with minimal skew. After OCR, Vizier automatically runs a cleanup pass through your Ollama model to fix spacing and punctuation.
+Results depend on image quality. Ensure the photo is well-lit with minimal skew. After transcription, a review window shows the text so you can correct it before it is saved. Turning on **Handwriting OCR assist** adds a second reading as a cross-check.
 
 ---
 

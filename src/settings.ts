@@ -1,4 +1,5 @@
-import { App, Notice, PluginSettingTab, Setting, requestUrl } from 'obsidian';
+import { App, Notice, PluginSettingTab, Setting } from 'obsidian';
+import { serverRequest } from './server_lifecycle';
 import VizierPlugin from './main';
 import { ModelDownloadModal } from './ui/ServerSetupModal';
 import { setDebugLogging } from './debug_log';
@@ -181,7 +182,7 @@ export class AIAgentSettingTab extends PluginSettingTab {
 	 */
 	private async offerOcrInstall(): Promise<void> {
 		try {
-			const res = await requestUrl({ url: `${this.plugin.settings.serverUrl}/models/status`, throw: false });
+			const res = await serverRequest(this.plugin.settings.serverUrl, '/models/status');
 			if (res.status === 200) {
 				const data = res.json as { cached?: boolean; installed?: boolean };
 				if (!data.installed || !data.cached) {
@@ -522,7 +523,7 @@ export class AIAgentSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Memory')
-			.setDesc('Extract durable facts from conversations and surface them in future sessions.')
+			.setDesc('Extract durable facts from conversations and surface them in future sessions. Also turns on the semantic vault index used by memory and search. Reload the plugin after changing it.')
 			.addToggle(t => t
 				.setValue(this.plugin.settings.features.memory)
 				.onChange(async (v) => { this.plugin.settings.features.memory = v; await this.plugin.saveSettings(); }));

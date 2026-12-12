@@ -18,7 +18,6 @@
  * the user's own notes.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 
 import type { App } from 'obsidian';
@@ -27,7 +26,9 @@ import { ContradictionReportSchema, type ContradictionReport } from '../schemas/
 import type { AIAgentSettings } from '../settings';
 import { recordRun } from '../traces';
 import { getAllClaims, type VaultClaim } from './claims';
-import { ensureFolder, sanitizeFilename, deduplicatePath } from '../utils/noteBuilder';
+import { ensureFolder, sanitizeFilename, deduplicatePath, localDate } from '../utils/noteBuilder';
+import { runExclusive } from '../utils/singleFlight';
+import { readJsonFile, writeJsonFileAtomic } from '../utils/jsonFile';
 
 // ── Tuning ─────────────────────────────────────────────────────────────────
 
@@ -46,15 +47,12 @@ function statePath(pluginDir: string): string {
 }
 
 function loadState(pluginDir: string): ScanState {
-	try {
-		const raw = fs.readFileSync(statePath(pluginDir), 'utf-8');
-		return JSON.parse(raw) as ScanState;
-	} catch { return { checked: [] }; }
+	return readJsonFile<ScanState>(statePath(pluginDir), { checked: [] });
 }
 
 function saveState(pluginDir: string, state: ScanState): void {
 	try {
-		fs.writeFileSync(statePath(pluginDir), JSON.stringify(state), 'utf-8');
+		writeJsonFileAtomic(statePath(pluginDir), state);
 	} catch { /* best-effort */ }
 }
 
@@ -71,7 +69,15 @@ export interface ScanResult {
 	flagged: number;
 }
 
-export async function runContradictionScan(
+export function runContradictionScan(
+	app: App,
+	settings: AIAgentSettings,
+	pluginDir: string
+): Promise<ScanResult> {
+	return runExclusive('Contradiction scan', () => runContradictionScanOnce(app, settings, pluginDir));
+}
+
+async function runContradictionScanOnce(
 	app: App,
 	settings: AIAgentSettings,
 	pluginDir: string
@@ -173,13 +179,15 @@ async function writeFlagNote(
 		'status: open',
 		`severity: ${report.severity}`,
 		`tension: ${report.tension_type}`,
-		`created: ${new Date().toISOString().slice(0, 10)}`,
+		`created: ${localDate()}`,
 		`claim_ids: [${a.claim.id}, ${b.claim.id}]`,
 		'---',
 		'',
 		`# Contradiction: [[${a.file.basename}]] vs [[${b.file.basename}]]`,
 		'',
 		`> [!warning] ${report.tension_type.replace(/_/g, ' ')} — ${report.severity} severity`,
+		'',
+		`*The claims below are copied as they read on ${localDate()}. If either note has changed since, check the note itself (claim ids above).*`,
 		'',
 		`**Claim A** (from [[${a.file.basename}]]):`,
 		`> ${a.claim.text}`,

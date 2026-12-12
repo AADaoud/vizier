@@ -1,7 +1,13 @@
 import { App } from 'obsidian';
 
+/** YYYY-MM-DD in the vault owner's time zone (OQ-9). */
+export function localDate(d: Date = new Date()): string {
+	const pad = (n: number) => String(n).padStart(2, '0');
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function today(): string {
-	return new Date().toISOString().slice(0, 10);
+	return localDate();
 }
 
 export function sanitizeFilename(name: string): string {
@@ -66,4 +72,12 @@ export async function deduplicatePath(app: App, base: string, ext = '.md'): Prom
 		n++;
 	}
 	return path;
+}
+
+/** Create a note in `folder`, adding -2, -3… to the name if it is taken. Returns the path. */
+export async function saveNewNote(app: App, folder: string, filename: string, content: string): Promise<string> {
+	await ensureFolder(app, folder);
+	const filePath = await deduplicatePath(app, folder ? `${folder}/${filename}` : filename);
+	await app.vault.create(filePath, content);
+	return filePath;
 }

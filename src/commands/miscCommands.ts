@@ -2,7 +2,7 @@ import { App } from 'obsidian';
 import { callOllama, callOllamaStructured } from '../utils/ollama';
 import { Prompts } from '../prompts';
 import { CommandConfig, AddMessage, ReplaceMessage } from './slashCommands';
-import { buildDateField } from '../utils/noteBuilder';
+import { buildDateField, localDate } from '../utils/noteBuilder';
 
 interface StandardizeTypeResult { type: string }
 const STANDARDIZE_TYPE_SCHEMA = {
@@ -111,7 +111,7 @@ export async function executeStandardize(
 
 		// Add created — AI parses embedded timestamps in the body, with ctime as fallback context
 		if (!hasCreated) {
-			const ctimeIso = new Date(file.stat.ctime).toISOString().slice(0, 10);
+			const ctimeIso = localDate(new Date(file.stat.ctime));
 			let isoDate = ctimeIso;
 			let usedFallback = false;
 			try {

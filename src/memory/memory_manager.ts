@@ -15,10 +15,10 @@
  * Storage: a single memories.json file in the plugin directory.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
 
-import { buildLLMConfig, callStructured } from '../llm_core';
+import { buildLLMConfig, callStructured, getEmbedding, cosineSimilarity } from '../llm_core';
+import { readJsonFile, writeJsonFileAtomic } from '../utils/jsonFile';
 import {
 	MemoryExtractionSchema,
 	DedupDecisionSchema,
@@ -74,6 +74,15 @@ function newId(): string {
 	return `m_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/** Of two duplicate memories, the one to keep: higher confidence, then more recent (AQ-2). */
+export function pickKeeper(a: StoredMemory, b: StoredMemory): StoredMemory {
+	if (a.confidence !== b.confidence) return a.confidence > b.confidence ? a : b;
+	return b.created > a.created ? b : a;
+}
+
+/** Cosine floor for embedding recall; same as the vault index. */
+const RECALL_MIN_COSINE = 0.35;
+
 // ── MemoryManager ─────────────────────────────────────────────────────────
 
 export class MemoryManager {
@@ -91,17 +100,13 @@ export class MemoryManager {
 	// ── Persistence ──────────────────────────────────────────────────
 
 	private load(): void {
-		try {
-			if (fs.existsSync(this.file)) {
-				const raw = fs.readFileSync(this.file, 'utf-8');
-				this.memories = JSON.parse(raw) as StoredMemory[];
-			}
-		} catch { this.memories = []; }
+		const data = readJsonFile<unknown>(this.file, []);
+		this.memories = Array.isArray(data) ? data as StoredMemory[] : [];
 	}
 
 	private save(): void {
 		try {
-			fs.writeFileSync(this.file, JSON.stringify(this.memories, null, 2), 'utf-8');
+			writeJsonFileAtomic(this.file, this.memories, true);
 		} catch { /* never crash on memory write failure */ }
 	}
 
@@ -132,14 +137,56 @@ export class MemoryManager {
 			...scored.filter(s => s.score > 0.05).slice(0, remaining).map(s => s.m),
 		];
 
-		// Track usage
-		for (const m of retrieved) {
+		this.markUsed(retrieved);
+		return retrieved;
+	}
+
+	/**
+	 * Recall for a chat turn (AQ-1): rank by embedding similarity when the
+	 * embedding model answers, else fall back to word overlap (`retrieve`).
+	 * Pinned memories are always included.
+	 */
+	async recall(query: string, k: number, settings: AIAgentSettings): Promise<StoredMemory[]> {
+		const unpinned = this.memories.filter(m => !m.pinned);
+		if (unpinned.length === 0) return this.retrieve(query, k);
+		try {
+			const cfg = buildLLMConfig(settings);
+			const q = await getEmbedding(cfg, query);
+			const scored: Array<{ m: StoredMemory; score: number }> = [];
+			for (const m of unpinned) {
+				const v = await this.vectorFor(cfg, m, q.model);
+				scored.push({ m, score: cosineSimilarity(q.vector, v) });
+			}
+			scored.sort((a, b) => b.score - a.score);
+			const pinned = this.memories.filter(m => m.pinned);
+			const retrieved = [
+				...pinned,
+				...scored.filter(s => s.score >= RECALL_MIN_COSINE).slice(0, Math.max(0, k - pinned.length)).map(s => s.m),
+			];
+			this.markUsed(retrieved);
+			return retrieved;
+		} catch {
+			return this.retrieve(query, k);
+		}
+	}
+
+	/** Embedding per memory, cached in memory (not on disk) by id, text and model. */
+	private vectors = new Map<string, { text: string; model: string; vector: number[] }>();
+
+	private async vectorFor(cfg: ReturnType<typeof buildLLMConfig>, m: StoredMemory, model: string): Promise<number[]> {
+		const hit = this.vectors.get(m.id);
+		if (hit && hit.text === m.text && hit.model === model) return hit.vector;
+		const r = await getEmbedding(cfg, m.text);
+		this.vectors.set(m.id, { text: m.text, model: r.model, vector: r.vector });
+		return r.vector;
+	}
+
+	private markUsed(list: StoredMemory[]): void {
+		for (const m of list) {
 			const stored = this.memories.find(s => s.id === m.id);
 			if (stored) { stored.uses++; stored.updated = Date.now(); }
 		}
-		this.save();
-
-		return retrieved;
+		if (list.length) this.save();
 	}
 
 	/** Inline memory command: user said "remember: X". */
@@ -328,9 +375,8 @@ export class MemoryManager {
 					);
 
 					if (decision.is_duplicate) {
-						// Keep the more recent, higher-confidence entry
-						const keep = a.confidence >= b.confidence ? a : b;
-						const drop = a.confidence >= b.confidence ? b : a;
+						const keep = pickKeeper(a, b);
+						const drop = keep === a ? b : a;
 						keep.uses += drop.uses;
 						keep.updated = Date.now();
 						this.memories = this.memories.filter(m => m.id !== drop.id);
@@ -353,7 +399,7 @@ export class MemoryManager {
 	 * Returns the stored memory if one was found and added.
 	 */
 	processInlineCommand(message: string): StoredMemory | null {
-		const match = /^remember:\s*(.+)$/im.exec(message);
+		const match = /^\s*remember:\s*([\s\S]+)$/i.exec(message);
 		if (!match || !match[1]) return null;
 		return this.addDirect(match[1].trim());
 	}

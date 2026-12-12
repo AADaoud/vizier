@@ -10,15 +10,16 @@ import { promptModal } from './ui/PromptModal';
 import { mapReduceSummarize } from './utils/chunking';
 import { initTraces } from './traces';
 import { initDebugLog, setDebugLogging } from './debug_log';
-import { warmCapabilities, buildLLMConfig } from './llm_core';
+import { warmCapabilities, buildLLMConfig, setCommandContextWindow } from './llm_core';
 import { invalidateVaultCache } from './agent/prompt_builder';
 import { setAgentVaultIndex, setAgentPluginDir, setAgentMemoryManager } from './agent/tool_execution';
 import { MemoryManager } from './memory/memory_manager';
 import { VaultIndex } from './memory/vault_index';
 import { runContradictionScan } from './epistemic/contradiction_engine';
 import { schedulerTick, TICK_MS, STARTUP_DELAY } from './scheduler';
+import { BusyError } from './utils/singleFlight';
 import { beginActivity, updateActivity, endActivity } from './ui/activity';
-import { registerServerEnsurer } from './server_lifecycle';
+import { registerServerEnsurer, setServerTokenFile } from './server_lifecycle';
 
 // ── Notice-based message helpers ───────────────────────────────────────────
 
@@ -32,6 +33,9 @@ function noticeCallbacks(): { addMessage: AddMessage; replaceMessage: AddMessage
 }
 
 // ── Plugin ─────────────────────────────────────────────────────────────────
+
+// How long after the workspace is ready to probe chat-model capabilities.
+const CAPABILITY_WARM_DELAY = 8_000;
 
 export default class VizierPlugin extends Plugin {
 	settings: AIAgentSettings;
@@ -59,7 +63,13 @@ export default class VizierPlugin extends Plugin {
 		setDebugLogging(this.settings.features.debugLog ?? false);
 
 		// ── Phase 0: warm capability cache for all configured models ──
-		void warmCapabilities(buildLLMConfig(this.settings));
+		// Deferred until well after launch, so probing does not make Ollama
+		// load models while Obsidian is still starting.
+		this.app.workspace.onLayoutReady(() => {
+			this.registerInterval(window.setTimeout(() => {
+				void warmCapabilities(buildLLMConfig(this.settings));
+			}, CAPABILITY_WARM_DELAY) as unknown as number);
+		});
 
 		// ── Phase 3: give agent tools access to shared context ────────
 		setAgentPluginDir(pluginDir);
@@ -74,8 +84,8 @@ export default class VizierPlugin extends Plugin {
 			// Incremental vault re-index in the background — deferred well after
 			// launch so it doesn't compete with Obsidian startup, Ollama warm-up,
 			// and capability probing (that contention both slowed launch and made
-			// the first embeddings fail). Steady-state runs are cheap: unchanged
-			// chunks are skipped via text_hash, so no embeddings are issued.
+			// the first embeddings fail). Steady-state runs are cheap: chunks
+			// whose text and embedding model are unchanged issue no embeddings.
 			const REINDEX_STARTUP_DELAY = 20_000;
 			this.app.workspace.onLayoutReady(() => {
 				const startReindex = () => {
@@ -110,7 +120,7 @@ export default class VizierPlugin extends Plugin {
 				this.app.vault.on('modify', (file) => {
 					if (file instanceof TFile && file.extension === 'md') {
 						invalidateVaultCache();
-						void this.vaultIndex?.indexFile(file, this.app, this.settings);
+						this.vaultIndex?.scheduleIndexFile(file, this.app, this.settings);
 					}
 				})
 			);
@@ -118,7 +128,7 @@ export default class VizierPlugin extends Plugin {
 				this.app.vault.on('create', (file) => {
 					if (file instanceof TFile && file.extension === 'md') {
 						invalidateVaultCache();
-						void this.vaultIndex?.indexFile(file, this.app, this.settings);
+						this.vaultIndex?.scheduleIndexFile(file, this.app, this.settings);
 					}
 				})
 			);
@@ -135,7 +145,7 @@ export default class VizierPlugin extends Plugin {
 					if (file instanceof TFile && file.extension === 'md') {
 						invalidateVaultCache();
 						void this.vaultIndex?.removeFile(oldPath);
-						void this.vaultIndex?.indexFile(file, this.app, this.settings);
+						this.vaultIndex?.scheduleIndexFile(file, this.app, this.settings);
 					}
 				})
 			);
@@ -147,6 +157,8 @@ export default class VizierPlugin extends Plugin {
 		// (transcripts, Wikipedia lookups, OCR) instead of failing with
 		// "server not running" and asking the user to start it by hand.
 		registerServerEnsurer((url) => this.serverManager.ensureServer(url));
+		// The server keeps its access token next to vizier_server.py.
+		setServerTokenFile(pluginDir ? `${pluginDir}/.vizier_token` : null);
 
 		// Auto-start with Obsidian when setup was already done. Deferred so it
 		// never competes with vault load; failure is quiet — on-demand ensure
@@ -250,7 +262,7 @@ export default class VizierPlugin extends Plugin {
 		if (pluginDir) {
 			const tick = () => {
 				void schedulerTick(this.app, this.settings, pluginDir, this.memoryManager)
-					.catch((err: unknown) => console.warn('[Vizier] scheduler tick failed:', err));
+					.catch((err: unknown) => { if (!(err instanceof BusyError)) console.warn('[Vizier] scheduler tick failed:', err); });
 			};
 			this.registerInterval(window.setTimeout(tick, STARTUP_DELAY) as unknown as number);
 			this.registerInterval(window.setInterval(tick, TICK_MS));
@@ -262,7 +274,7 @@ export default class VizierPlugin extends Plugin {
 					new Notice('Running daily jobs…');
 					void schedulerTick(this.app, this.settings, pluginDir, this.memoryManager, true)
 						.then(ran => new Notice(ran.length ? `Daily jobs done: ${ran.join(', ')}` : 'No jobs enabled — check feature toggles in settings.', 8000))
-						.catch((err: unknown) => new Notice(`Daily jobs failed: ${err instanceof Error ? err.message : String(err)}`, 8000));
+						.catch((err: unknown) => new Notice(err instanceof BusyError ? err.message : `Daily jobs failed: ${err instanceof Error ? err.message : String(err)}`, 8000));
 				},
 			});
 		}
@@ -472,7 +484,7 @@ export default class VizierPlugin extends Plugin {
 				const entityB = await promptModal(this.app, 'Link entities — second entity', 'Name of second entity…');
 				if (!entityB) return;
 				const { addMessage, replaceMessage } = noticeCallbacks();
-				await executeLink(`${entityA} | ${entityB}`, this.app, addMessage, replaceMessage);
+				await executeLink(`${entityA} | ${entityB}`, this.app, addMessage, replaceMessage, this.settings);
 			},
 		});
 
@@ -590,6 +602,7 @@ export default class VizierPlugin extends Plugin {
 	}
 
 	onunload() {
+		void this.vaultIndex?.flush();
 		this.serverManager.stopServer();
 	}
 
@@ -631,10 +644,12 @@ export default class VizierPlugin extends Plugin {
 		}
 		const migrated = migrateLegacyRoleDefaults(base.roles);
 		this.settings = base;
+		setCommandContextWindow(base.localContextWindow ?? 8192);
 		if (migrated) await this.saveSettings();
 	}
 
 	async saveSettings() {
+		setCommandContextWindow(this.settings.localContextWindow ?? 8192);
 		await this.saveData(this.settings);
 	}
 }

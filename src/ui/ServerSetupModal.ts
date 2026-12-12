@@ -1,9 +1,9 @@
-import { App, Modal, Notice, FileSystemAdapter, requestUrl } from 'obsidian';
+import { App, Modal, Notice, FileSystemAdapter } from 'obsidian';
 import { type ChildProcess, spawn, type SpawnOptions } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { logger } from '../utils/logger';
-import type { EnsureServerResult } from '../server_lifecycle';
+import { serverPort, serverRequest, type EnsureServerResult } from '../server_lifecycle';
 
 const _proc = (globalThis as Record<string, unknown>)['process'] as { env: Record<string, string>; platform?: string } | undefined;
 const IS_WINDOWS = _proc?.platform === 'win32';
@@ -35,6 +35,13 @@ function venvPython(pluginDir: string): string {
 		? path.join(pluginDir, '.venv', 'Scripts', 'python.exe')
 		: path.join(pluginDir, '.venv', 'bin', 'python3');
 }
+
+// The server's Wikipedia search needs wikipedia-api 0.12 or newer.
+// Version ranges the server code is written against: new minor releases are
+// picked up, a new major version (which may change the API) is not.
+const WIKIPEDIA_API_REQUIREMENT = 'wikipedia-api>=0.12,<1';
+const YOUTUBE_TRANSCRIPT_REQUIREMENT = 'youtube-transcript-api>=1.2,<2';
+const EASYOCR_REQUIREMENT = 'easyocr>=1.7,<2';
 
 /** Returns the venv pip executable path, platform-aware. */
 function venvPip(pluginDir: string): string {
@@ -90,10 +97,7 @@ export class TranscriptServerManager {
 	/** Check if the server is reachable at the given URL. */
 	async isServerReachable(serverUrl: string): Promise<boolean> {
 		try {
-			const res = await requestUrl({
-				url: `${serverUrl}/health`,
-				throw: false,
-			});
+			const res = await serverRequest(serverUrl, '/health', { timeoutMs: 5_000 });
 			// Any response (even 500) means the server is up
 			return res.status > 0;
 		} catch {
@@ -102,10 +106,12 @@ export class TranscriptServerManager {
 	}
 
 	/** Start the server using a venv inside the plugin directory. */
-	startServer(): Promise<void> {
+	startServer(serverUrl: string): Promise<void> {
 		return new Promise((resolve, reject) => {
 			const script = path.join(this.pluginDir, 'vizier_server.py');
-			this.process = spawnProc(venvPython(this.pluginDir), [script], {
+			// The server listens where the "Vizier server URL" setting points.
+			const port = String(serverPort(serverUrl));
+			this.process = spawnProc(venvPython(this.pluginDir), [script, '--port', port], {
 				cwd: this.pluginDir,
 			});
 
@@ -156,7 +162,7 @@ export class TranscriptServerManager {
 			if (await this.isServerReachable(serverUrl)) return 'ok';
 			if (!this.isSetupDone) return 'no-setup';
 			try {
-				await this.startServer();
+				await this.startServer(serverUrl);
 			} catch {
 				return 'offline';
 			}
@@ -262,7 +268,7 @@ export class ServerSetupModal extends Modal {
 				}
 
 				log('Installing core dependencies (youtube-transcript-api, wikipedia-api)…');
-				const pipOk = await runCmd(pip, ['install', 'youtube-transcript-api', 'wikipedia-api'], pluginDir, log);
+				const pipOk = await runCmd(pip, ['install', '-U', YOUTUBE_TRANSCRIPT_REQUIREMENT, WIKIPEDIA_API_REQUIREMENT], pluginDir, log);
 				if (!pipOk) {
 					log('❌ Dependency installation failed. Check the log above.');
 					startBtn.disabled = false;
@@ -270,9 +276,10 @@ export class ServerSetupModal extends Modal {
 					return;
 				}
 			} else {
-				// Venv exists — ensure wikipedia-api is present (may be missing on older installs)
+				// Venv exists — ensure wikipedia-api is present and recent enough
+				// (older installs may lack it, or have a version without search).
 				log('Checking for wikipedia-api…');
-				const wikiOk = await runCmd(pip, ['install', 'wikipedia-api'], pluginDir, log);
+				const wikiOk = await runCmd(pip, ['install', '-U', WIKIPEDIA_API_REQUIREMENT], pluginDir, log);
 				if (!wikiOk) {
 					log('⚠ Could not install wikipedia-api — Wikipedia features will be unavailable.');
 				}
@@ -290,7 +297,7 @@ export class ServerSetupModal extends Modal {
 
 			log('Starting server…');
 			try {
-				await this.manager.startServer();
+				await this.manager.startServer(this.serverUrl);
 				log('Server started.');
 				new Notice('Vizier server started.');
 				this.onStarted();
@@ -396,7 +403,7 @@ export class ModelDownloadModal extends Modal {
 
 			// Install easyocr (heavy: PyTorch etc.)
 			const pip = venvPip(this.pluginDir);
-			const pipOk = await runCmd(pip, ['install', 'easyocr'], this.pluginDir, log);
+			const pipOk = await runCmd(pip, ['install', EASYOCR_REQUIREMENT], this.pluginDir, log);
 			if (!pipOk) {
 				spinner.addClass('vizier-hidden');
 				statusEl.textContent = 'Installation failed. Check the log above.';
@@ -408,7 +415,7 @@ export class ModelDownloadModal extends Modal {
 
 			// Trigger model download (non-blocking — server returns 202 immediately)
 			try {
-				await requestUrl({ url: `${this.serverUrl}/models/download`, method: 'POST', throw: false });
+				await serverRequest(this.serverUrl, '/models/download', { method: 'POST' });
 			} catch { /* ignore */ }
 
 			// Poll for completion every 5 s
@@ -423,7 +430,7 @@ export class ModelDownloadModal extends Modal {
 	private async pollStatus(spinner: HTMLElement, statusEl: HTMLElement): Promise<void> {
 		this.pollCount++;
 		try {
-			const res = await requestUrl({ url: `${this.serverUrl}/models/status`, throw: false });
+			const res = await serverRequest(this.serverUrl, '/models/status');
 			if (res.status === 200) {
 				const data = res.json as { cached?: boolean };
 				if (data.cached) {

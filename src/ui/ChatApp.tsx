@@ -13,6 +13,8 @@ import {
 import '../commands/registerAll';
 import { categoryEnabled } from '../commands/categories';
 import { dispatch, CommandContext } from '../commands/registry';
+import { routeSlash } from '../commands/route';
+import { buildLLMConfig, callStreaming, withPreferredModel } from '../llm_core';
 import { runAgentLoop, type AgentEvent } from '../agent/loop';
 import type { MemoryManager } from '../memory/memory_manager';
 import { getActivities, onActivityChange, beginActivity, endActivity, type ActivityItem } from './activity';
@@ -76,6 +78,8 @@ function loadHistory(app: App): Message[] {
 		return [];
 	}
 }
+
+const HISTORY_SAVE_DELAY_MS = 800;
 
 function saveHistory(app: App, messages: Message[]): void {
 	try {
@@ -187,6 +191,9 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 	const [commandLoading, setCommandLoading] = useState(false);
 	const [streaming, setStreaming] = useState(false);
 	const [model, setModel] = useState(settings.defaultModel);
+	// Set only when the user picks a model: until then the agent keeps the
+	// configured role chain (OQ-2).
+	const pickedModelRef = useRef<string | undefined>(undefined);
 	const [pickerIndex, setPickerIndex] = useState(0);
 	const [availableModels, setAvailableModels] = useState<string[]>([]);
 	const [ollamaStatus, setOllamaStatus] = useState<'checking' | 'online' | 'offline'>('checking');
@@ -210,6 +217,10 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 	const abortRef = useRef<AbortController | null>(null);
 
 	const isLoading = commandLoading || streaming;
+	// Set synchronously on send. `isLoading` is read from a render closure, so
+	// two Enter presses in one frame would otherwise both pass the guard.
+	const sendingRef = useRef(false);
+	useEffect(() => { if (!isLoading) sendingRef.current = false; }, [isLoading]);
 	const isSplash  = messages.length === 0;
 
 	// ── Ollama model discovery ─────────────────────────────────────────
@@ -231,7 +242,16 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 	}, [settings.ollamaUrl]);
 
 	useEffect(() => { void fetchModels(); }, [fetchModels]);
-	useEffect(() => { saveHistory(app, messages); }, [messages]);
+	// Persist history after a short pause, not on every streamed token: each
+	// save serialises the whole conversation on the UI thread.
+	const latestMessages = useRef(messages);
+	latestMessages.current = messages;
+	useEffect(() => {
+		const t = window.setTimeout(() => saveHistory(app, messages), HISTORY_SAVE_DELAY_MS);
+		return () => window.clearTimeout(t);
+	}, [messages]);
+	// Never lose the tail of a conversation when the view closes mid-pause.
+	useEffect(() => () => saveHistory(app, latestMessages.current), []);
 	useEffect(() => onActivityChange(() => setActivities(getActivities())), []);
 
 	// Smart auto-scroll: follow the stream only while the user is near the
@@ -344,6 +364,9 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		setStreaming(true);
 		setAgentStatus('Thinking…');
 		const myRun = ++runIdRef.current;
+		// A new run supersedes any run still in flight: stop it for real, so it
+		// cannot keep calling tools (and writing notes) behind this one.
+		abortRef.current?.abort();
 		abortRef.current = new AbortController();
 		const signal = abortRef.current.signal;
 
@@ -357,7 +380,7 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		const conversationHistory = history.map(m => ({ role: m.role, content: m.content }));
 
 		// Retrieve memories for this turn
-		const memories = memoryManager ? memoryManager.retrieve(userContent, 5) : [];
+		const memories = memoryManager ? await memoryManager.recall(userContent, 5, settings) : [];
 
 		// Accumulate the assistant's prose so post-turn extraction sees both sides
 		let assistantText = '';
@@ -432,7 +455,8 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 					}
 				},
 				memories,
-				signal
+				signal,
+				pickedModelRef.current
 			);
 
 			// Post-turn memory extraction (non-blocking, only if memory feature enabled)
@@ -480,47 +504,21 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		]);
 
 		try {
-			// eslint-disable-next-line no-restricted-globals
-			const response = await fetch(`${settings.ollamaUrl}/api/chat`, {
-				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					model,
-					messages: [
-						...history.map(m => ({ role: m.role, content: m.content })),
-						{ role: 'user', content: userContent },
-					],
-					stream: true,
-				}),
+			// Through llm_core: the picked model first, the configured chain as
+			// fallback, local context size, and an idle timeout.
+			const cfg = withPreferredModel(buildLLMConfig(settings), model);
+			await callStreaming(cfg, 'default', [
+				...history.map(m => ({ role: m.role, content: m.content })),
+				{ role: 'user' as const, content: userContent },
+			], {}, token => {
+				setMessages(prev => {
+					const last = prev[prev.length - 1];
+					if (last?.role === 'assistant') {
+						return [...prev.slice(0, -1), { role: 'assistant', content: last.content + token }];
+					}
+					return prev;
+				});
 			});
-
-			if (!response.ok) throw new Error(`HTTP ${response.status}`);
-			if (!response.body) throw new Error('No response body');
-
-			const reader  = response.body.getReader();
-			const decoder = new TextDecoder();
-
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				const chunk = decoder.decode(value, { stream: true });
-				for (const line of chunk.split('\n')) {
-					if (!line.trim()) continue;
-					try {
-						const parsed = JSON.parse(line) as { message?: { content?: string } };
-						const token = parsed.message?.content ?? '';
-						if (token) {
-							setMessages(prev => {
-								const last = prev[prev.length - 1];
-								if (last?.role === 'assistant') {
-									return [...prev.slice(0, -1), { role: 'assistant', content: last.content + token }];
-								}
-								return prev;
-							});
-						}
-					} catch { /* partial JSON */ }
-				}
-			}
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : String(err);
 			const isConnErr = /failed to fetch|econnrefused|networkerror|network error/i.test(msg);
@@ -537,12 +535,10 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 		} finally {
 			setStreaming(false);
 		}
-	}, [model, settings.ollamaUrl]);
+	}, [model, settings]);
 
 	// ── Send handler ───────────────────────────────────────────────────
-	const handleSend = useCallback(async () => {
-		const text = input.trim();
-		if (!text || isLoading) return;
+	const dispatchInput = useCallback(async (text: string) => {
 		setInput('');
 		if (textareaRef.current) textareaRef.current.setCssStyles({ height: 'auto' });
 
@@ -562,8 +558,10 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 			serverUrl: settings.serverUrl,
 		};
 
-		// Slash commands route through the existing dispatch system (thin shortcuts)
-		if (parsed) {
+		// Slash commands route through the existing dispatch system (thin shortcuts).
+		// An unknown or switched-off command goes to the agent as free text, which
+		// shows the user message itself, so it is not added here too (OQ-4).
+		if (parsed && routeSlash(parsed.id, settings.commandModules) === 'dispatch') {
 			addMessage('user', text);
 
 			const ctx: CommandContext = {
@@ -581,30 +579,29 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 				},
 			};
 
-			// A command whose group is switched off behaves like an unknown one:
-			// skip dispatch and let it fall through to the agent as free text.
-			const matchedCmd = SLASH_COMMANDS.find(c => c.id === parsed.id);
-			const groupDisabled = matchedCmd ? !categoryEnabled(matchedCmd.category, settings.commandModules) : false;
-
-			const promise = groupDisabled ? null : dispatch(parsed.id, parsed.args, ctx);
+			const promise = dispatch(parsed.id, parsed.args, ctx);
 			if (promise !== null) {
 				setCommandLoading(true);
 				try { await promise; }
 				finally { setCommandLoading(false); }
-				return;
 			}
-
-			// Unknown or disabled slash command — let the agent handle it as free
-			// text (removes the hard "Unknown command" error for agent-era usage)
+			return;
 		}
 
 		// Free-form message → agent loop (or legacy streaming if feature is off)
 		if (settings.features.agentLoop) {
-			await sendToAgent(messages, parsed ? text : text);
+			await sendToAgent(messages, text);
 		} else {
 			await sendToOllama(messages, text);
 		}
-	}, [input, isLoading, messages, app, model, settings, memoryManager, addMessage, addFindResults, replaceLastMessage, sendToAgent, sendToOllama]);
+	}, [messages, app, model, settings, memoryManager, addMessage, addFindResults, replaceLastMessage, sendToAgent, sendToOllama]);
+
+	const handleSend = useCallback(async () => {
+		const text = input.trim();
+		if (!text || isLoading || sendingRef.current) return;
+		sendingRef.current = true;
+		try { await dispatchInput(text); } finally { sendingRef.current = false; }
+	}, [input, isLoading, dispatchInput]);
 
 	const selectCommand = (cmd: SlashCommand) => {
 		setInput(cmd.template);
@@ -639,7 +636,7 @@ export const ChatApp = ({ settings, initialCommand, onRegisterInputInjector, mem
 				<select
 					className="ai-chat-model-select"
 					value={ollamaStatus === 'online' ? model : ''}
-					onChange={e => setModel(e.target.value)}
+					onChange={e => { pickedModelRef.current = e.target.value; setModel(e.target.value); }}
 					disabled={ollamaStatus !== 'online'}
 					title="Model for slash commands. Free-form chat uses the role chains from Vizier settings."
 				>

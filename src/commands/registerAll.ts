@@ -6,7 +6,7 @@ import {
 } from './slashCommands';
 import {
 	executeCreatePerson, executeCreateEvent, executeCreateIdea, executeCreateEntity,
-	executeLink, executeBridge, executeTimeline,
+	executeLink, executeUnlink, executeBridge, executeTimeline,
 } from './humanNetworkCommands';
 import { executeStandardize } from './miscCommands';
 import {
@@ -28,9 +28,17 @@ register('edit', (args, ctx) =>
 	executeEdit(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.model, ctx.config)
 );
 
-register('find', (args, ctx) =>
-	executeFind(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.addFindResults, ctx.model, ctx.config)
-);
+register('find', (args, ctx) => {
+	const index = getAgentVaultIndex();
+	const contentSearch = index
+		? async (q: string) => {
+			if ((await index.getChunks()).length === 0) return null; // not built yet
+			const hits = await index.search(q, ctx.settings, 30);
+			return [...new Set(hits.map(h => h.chunk.path))];
+		}
+		: undefined;
+	return executeFind(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.addFindResults, ctx.model, ctx.config, contentSearch);
+});
 
 register('summarize', (args, ctx) =>
 	executeSummarize(args, ctx.addMessage, ctx.replaceMessage, ctx.model, ctx.config)
@@ -71,7 +79,11 @@ register('idea', (args, ctx) =>
 );
 
 register('link', (args, ctx) =>
-	executeLink(args, ctx.app, ctx.addMessage, ctx.replaceMessage)
+	executeLink(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.settings)
+);
+
+register('unlink', (args, ctx) =>
+	executeUnlink(args, ctx.app, ctx.addMessage, ctx.replaceMessage, ctx.settings)
 );
 
 register('entity', (args, ctx) =>

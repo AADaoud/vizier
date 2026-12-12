@@ -22,6 +22,9 @@ export interface FakeApp {
 		getAbstractFileByPath: (p: string) => TFile | null;
 		createFolder: (p: string) => Promise<void>;
 		cachedRead: (f: TFile) => Promise<string>;
+		read: (f: TFile) => Promise<string>;
+		create: (p: string, content: string) => Promise<TFile>;
+		modify: (f: TFile, content: string) => Promise<void>;
 	};
 	metadataCache: {
 		getFileCache: (f: TFile) => { frontmatter?: Record<string, unknown> } | null;
@@ -31,6 +34,8 @@ export interface FakeApp {
 		getActiveFile: () => TFile | null;
 	};
 	__createdFolders: string[];
+	/** Current text of every note, including ones created or modified by the code under test. */
+	__contents: Map<string, string>;
 }
 
 function makeFile(note: FakeNote): TFile {
@@ -65,6 +70,7 @@ export function createFakeApp(notes: FakeNote[], activePath?: string): FakeApp {
 
 	return {
 		__createdFolders: createdFolders,
+		__contents: contentByPath,
 		vault: {
 			getMarkdownFiles: () => files,
 			getAbstractFileByPath: (p: string) =>
@@ -74,6 +80,16 @@ export function createFakeApp(notes: FakeNote[], activePath?: string): FakeApp {
 				existingPaths.add(p);
 			},
 			cachedRead: async (f: TFile) => contentByPath.get(f.path) ?? '',
+			read: async (f: TFile) => contentByPath.get(f.path) ?? '',
+			create: async (p: string, content: string) => {
+				if (existingPaths.has(p)) throw new Error(`File already exists: ${p}`);
+				const f = makeFile({ path: p });
+				files.push(f);
+				existingPaths.add(p);
+				contentByPath.set(p, content);
+				return f;
+			},
+			modify: async (f: TFile, content: string) => { contentByPath.set(f.path, content); },
 		},
 		metadataCache: {
 			getFileCache: (f: TFile) => {

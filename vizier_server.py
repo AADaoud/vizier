@@ -2,19 +2,63 @@
 """
 Vizier server — YouTube transcripts, Wikipedia lookup, and optional OCR assist.
 
-Install: pip install youtube-transcript-api wikipedia-api
-Optional (OCR assist only): pip install easyocr pillow
-Run:     python3 vizier_server.py
+Install: pip install "youtube-transcript-api>=1.2,<2" "wikipedia-api>=0.12,<1"
+Optional (OCR assist only): pip install "easyocr>=1.7,<2" pillow
+Run:     python3 vizier_server.py [--port 11435] [--token-file PATH]
+
+Every route except /health needs the access token in the X-Vizier-Token
+header. The token lives in .vizier_token next to this script (created on first
+start); the plugin reads it from there.
 """
 
+import argparse
 import base64
+import hmac
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+import secrets
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-PORT = 11435
+DEFAULT_PORT = 11435
+
+# The only browser origin allowed to call this server. The plugin itself calls
+# it from Obsidian; any other web page open on this machine is refused.
+ALLOWED_ORIGIN = 'app://obsidian.md'
+
+# Access token, loaded at start (see load_token).
+TOKEN = ''
+
+# Largest request body accepted (an OCR image, base64-encoded).
+MAX_BODY_BYTES = 32 * 1024 * 1024
 
 _ocr_reader = None
+
+
+_NETWORK_ERROR_NAMES = ('ConnectionError', 'ConnectError', 'ProxyError', 'Timeout', 'TimeoutError')
+
+
+def is_network_error(e: BaseException) -> bool:
+    """True for a failure to reach the internet, whichever HTTP library raised it."""
+    if isinstance(e, (ConnectionError, TimeoutError)):
+        return True
+    return any(any(n in cls.__name__ for n in _NETWORK_ERROR_NAMES) for cls in type(e).__mro__)
+
+
+def load_token(path: str) -> str:
+    """Read the access token, creating it (owner-only) on first start."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            token = f.read().strip()
+        if token:
+            return token
+    except FileNotFoundError:
+        pass
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+        f.write(token)
+    return token
 
 
 def get_ocr_reader():
@@ -29,17 +73,54 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args) -> None:
         pass  # silence default access logs
 
+    def _origin_allowed(self) -> bool:
+        """Requests with no Origin header (the plugin, curl) or the Obsidian origin pass."""
+        origin = self.headers.get('Origin')
+        if origin is None or origin == ALLOWED_ORIGIN:
+            return True
+        self._reply(403, {'error': 'origin not allowed'})
+        return False
+
+    def _token_ok(self) -> bool:
+        """True when the request carries the access token; otherwise replies 401."""
+        sent = self.headers.get('X-Vizier-Token', '')
+        if TOKEN and hmac.compare_digest(sent.encode(), TOKEN.encode()):
+            return True
+        self._reply(401, {'error': 'missing or wrong access token'})
+        return False
+
+    def _read_body(self):
+        """Return the request body, or None after replying when it is missing or too large."""
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._reply(400, {'error': 'invalid Content-Length'})
+            return None
+        if length > MAX_BODY_BYTES:
+            self._reply(413, {'error': 'request body too large'})
+            return None
+        return self.rfile.read(length)
+
     def do_OPTIONS(self) -> None:
+        if not self._origin_allowed():
+            return
         self.send_response(204)
         self._cors_headers()
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._origin_allowed():
+            return
         parsed = urlparse(self.path)
+        if parsed.path == '/health':
+            self._reply(200, {'status': 'ok'})
+            return
+        if not self._token_ok():
+            return
         if parsed.path == '/transcript':
             self._handle_transcript(parsed)
-        elif parsed.path == '/health':
-            self._reply(200, {'status': 'ok'})
         elif parsed.path == '/models/status':
             self._handle_models_status()
         elif parsed.path == '/wiki/search':
@@ -50,6 +131,10 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(404, {'error': 'not found'})
 
     def do_POST(self) -> None:
+        if not self._origin_allowed():
+            return
+        if not self._token_ok():
+            return
         path_part = urlparse(self.path).path
         if path_part == '/ocr':
             self._handle_ocr()
@@ -72,11 +157,12 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError:
             self._reply(503, {'error': 'youtube-transcript-api not installed. Run "Vizier: Setup / start Vizier server" to install dependencies.'})
         except Exception as e:
-            self._reply(500, {'error': str(e)})
+            self._upstream_failed(e, 'YouTube')
 
     def _handle_ocr(self) -> None:
-        length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(length)
+        body = self._read_body()
+        if body is None:
+            return
         try:
             data = json.loads(body)
         except Exception:
@@ -123,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError:
             self._reply(503, {'error': 'wikipedia-api not installed. Run: pip install wikipedia-api'})
         except Exception as e:
-            self._reply(500, {'error': str(e)})
+            self._upstream_failed(e, 'Wikipedia')
 
     def _handle_wiki_page(self, parsed) -> None:
         title = parse_qs(parsed.query).get('title', [None])[0]
@@ -169,7 +255,7 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError:
             self._reply(503, {'error': 'wikipedia-api not installed. Run: pip install wikipedia-api'})
         except Exception as e:
-            self._reply(500, {'error': str(e)})
+            self._upstream_failed(e, 'Wikipedia')
 
     def _handle_models_status(self) -> None:
         import os
@@ -197,10 +283,17 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=download, daemon=True).start()
         self._reply(202, {'status': 'downloading'})
 
+    def _upstream_failed(self, e: Exception, service: str) -> None:
+        if is_network_error(e):
+            self._reply(502, {'error': f'Could not reach {service}. Check the internet connection and try again.'})
+        else:
+            self._reply(500, {'error': str(e)})
+
     def _cors_headers(self) -> None:
-        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Origin', ALLOWED_ORIGIN)
+        self.send_header('Vary', 'Origin')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Vizier-Token')
 
     def _reply(self, status: int, body: dict) -> None:
         data = json.dumps(body).encode()
@@ -213,8 +306,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    server = HTTPServer(('127.0.0.1', PORT), Handler)
-    print(f'Vizier server running on http://127.0.0.1:{PORT}', flush=True)
+    parser = argparse.ArgumentParser(description='Vizier local server')
+    parser.add_argument('--port', type=int, default=DEFAULT_PORT)
+    parser.add_argument('--token-file', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '.vizier_token'))
+    args = parser.parse_args()
+    port = args.port
+    TOKEN = load_token(args.token_file)
+    # Threaded, so a slow page fetch or OCR run does not block /health.
+    server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    server.daemon_threads = True
+    print(f'Vizier server running on http://127.0.0.1:{port}', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
